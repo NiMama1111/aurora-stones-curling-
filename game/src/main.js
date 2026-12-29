@@ -320,7 +320,7 @@ canvas.addEventListener('pointermove', e => {
     const pull = Math.hypot(dx, dy);
     if (pull > 14) {
       G.aimAngle = Math.atan2(dy, dx);
-      G.aimPower = Math.max(0.05, Math.min(1, pull / 380));
+      G.aimPower = Math.max(0.05, Math.min(1, pull / 300));
     }
   }
 });
@@ -371,8 +371,8 @@ function update(now) {
   G.particles = G.particles.filter(p => p.life > 0);
 
   if (!G.paused && !G.shotMode && G.screen === 'play') {
-    if (spaceHeld && G.phase === 'moving') G.sweep = Math.min(1, G.sweep + dt * 2.4);
-    else G.sweep = Math.max(0, G.sweep - dt * 1.7);
+    if (spaceHeld && G.phase === 'moving') G.sweep = Math.min(1, G.sweep + dt * 3.4);
+    else G.sweep = Math.max(0, G.sweep - dt * 1.1);
 
     if (G.phase === 'aiAim') {
       G.aiTimer -= dt;
@@ -618,6 +618,7 @@ function drawHud() {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(x + 74 + w * drawPower - 2, y - 14, 4, 28);
     text('button', x + 74 + w * drawPower, y + 24, 14, '#bfe6ff', 'center', 600);
+    text(Math.round(G.aimPower * 100) + '%', x + 74 + w + 34, y + 6, 20, '#ffffff', 'left', 800);
   }
   // Sweep meter while moving.
   if (G.phase === 'moving') {
@@ -651,8 +652,8 @@ function draw() {
   if (G.screen === 'play' && (G.phase === 'aim' || G.phase === 'aiAim')) {
     const pts = predictedPath();
     pts.forEach((p, i) => {
-      ctx.fillStyle = `rgba(20,90,160,${0.75 - i / pts.length * 0.45})`;
-      ctx.beginPath(); ctx.arc(p.x, p.y, 5.5, 0, 7); ctx.fill();
+      ctx.fillStyle = `rgba(10,70,140,${0.95 - i / pts.length * 0.4})`;
+      ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, 7); ctx.fill();
     });
     if (pts.length) {
       const end = pts[pts.length - 1];
