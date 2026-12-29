@@ -1029,7 +1029,7 @@ function drawHud() {
       ctx.fillStyle = i < stonesLeft(t) ? TEAM[t].main : 'rgba(255,255,255,0.18)';
       ctx.beginPath(); ctx.arc(x + 66 + i * 19, 94, 6.5, 0, 7); ctx.fill();
     }
-    if (G.hammer === t) text('🔨 HAMMER', x + 128, 58, 15, '#ffd76a', 'left', 800);
+    if (G.hammer === t) text('🔨', x + 150, 58, 16, '#ffd76a', 'left', 800);
   }
   text(`END ${Math.min(G.end, G.totalEnds)} / ${G.totalEnds}`, 1405, 50, 27, '#ffffff', 'center', 800);
   const shot = scoreEnd();
