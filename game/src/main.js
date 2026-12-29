@@ -1,7 +1,10 @@
-// Aurora Stones — an original top-down curling game.
-// Drag back and release to throw. While your stone slides, sweep with fast
-// mouse strokes (or hold Space) to carry it further. Red vs Yellow, eight
-// stones each per end, four ends, hammer to the team that did not score.
+// Aurora Stones — Aurora Charge Curling.
+// Sweep to charge the ice with aurora light: charged ice lasts the whole end,
+// and later stones riding the glow glide further and curl less. Call your
+// shot (Draw / Guard / Takeout / Freeze / Raise), mind the free-guard rule,
+// and win by measured centimetres. Drag back and release to throw; sweep
+// with fast mouse strokes or hold Space. Eight stones each per end, hammer
+// to the team that did not score.
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 const statusEl = document.getElementById('status');
@@ -16,6 +19,20 @@ const SWEPT_FRICTION = 30;    // while sweeping hard
 const RESTITUTION = 0.92;
 const STONES_PER_END = 8;
 const TOTAL_ENDS = 4;
+const CM_PER_PX = 1.06;       // house radius 172px ≈ 183cm (real 12-foot house)
+const HOG_X = HOUSE.x - HOUSE.r - 130;
+const AI_LEVELS = [
+  { name: 'Rookie', err: 0.038, powerErr: 0.075, takeout: 0.35 },
+  { name: 'Pro', err: 0.017, powerErr: 0.038, takeout: 0.8 },
+  { name: 'Champion', err: 0.006, powerErr: 0.016, takeout: 1 },
+];
+const CALLS = [
+  { id: 'draw', name: 'Draw', key: '1', desc: 'Stop in the house, closest to the button' },
+  { id: 'guard', name: 'Guard', key: '2', desc: 'Park in front of the house to protect shot stone' },
+  { id: 'takeout', name: 'Takeout', key: '3', desc: 'Hit their best stone out of the house' },
+  { id: 'freeze', name: 'Freeze', key: '4', desc: 'Stop touching their shot stone' },
+  { id: 'raise', name: 'Raise', key: '5', desc: 'Tap your own stone closer to the button' },
+];
 const TEAM = [
   { name: 'Red', main: '#e23b3b', dark: '#8f1d1d', light: '#ff8a7a' },
   { name: 'Yellow', main: '#f2b705', dark: '#9a7200', light: '#ffe27a' },
@@ -82,7 +99,10 @@ function clack(strength) {
 // ---- game state ----
 const G = {
   screen: 'title',        // title | play | endSummary | matchOver
-  mode: 'ai',             // ai | two
+  mode: 'ai',             // ai | two | practice
+  demo: false,            // quick 2-end match vs AI
+  aiLevel: 1,             // 0 Rookie | 1 Pro | 2 Champion
+  totalEnds: TOTAL_ENDS,
   paused: false,
   end: 1,
   hammer: 1,              // Yellow starts with hammer, Red throws first
@@ -106,6 +126,14 @@ const G = {
   lastScored: null,
   shotMode: false,
   time: 0,
+  call: 0,                // selected shot call index into CALLS
+  callStats: CALLS.map(() => ({ att: 0, hit: 0 })),
+  pendingCall: null,      // snapshot taken at throw time, judged in afterThrow
+  preThrow: null,         // stone positions before the throw (free-guard rule)
+  callResult: '',         // last judged call, shown in the coach strip
+  sweepSavedPx: 0,        // estimated extra carry from sweeping this stone
+  lastSweepSavedCm: 0,
+  measured: [],           // closest stones to the button, in cm, at end finish
 };
 
 function announce(text) { statusEl.textContent = text; }
@@ -113,21 +141,180 @@ function say(text, seconds = 3.2) { G.message = text; G.messageT = seconds; anno
 
 function resetMatch() {
   G.end = 1; G.hammer = 1; G.score = [0, 0]; G.endScores = [];
+  G.totalEnds = G.demo ? 2 : TOTAL_ENDS;
+  G.callStats = CALLS.map(() => ({ att: 0, hit: 0 }));
+  G.callResult = ''; G.measured = [];
   G.screen = 'play';
   startEnd();
 }
 function startEnd() {
   G.stones = []; G.thrown = [0, 0]; G.brushTrail = []; G.particles = []; G.auroraCharge = 0; G.auroraSeen = false;
+  G.pendingCall = null; G.preThrow = null; G.sweepSavedPx = 0;
   G.turn = 1 - G.hammer;
+  if (G.mode === 'practice') { G.turn = 0; G.thrown[1] = STONES_PER_END; }
   G.phase = 'aim'; G.aimAngle = 0; G.aimPower = 0.52; G.spin = 1; G.drag = null;
-  say(`End ${G.end} of ${TOTAL_ENDS} — ${TEAM[G.turn].name} to throw. ${TEAM[G.hammer].name} has the hammer.`);
+  say(G.mode === 'practice'
+    ? 'Practice ice — call a shot with keys 1-5, sweep to charge the glow.'
+    : `End ${G.end} of ${G.totalEnds} — ${TEAM[G.turn].name} to throw. ${TEAM[G.hammer].name} has the hammer.`);
   maybeAiTurn();
+}
+
+// ---- shot calls, free guard, measured finish, coach ----
+function inGuardZone(s) {
+  return s.live && s.x > HOG_X && s.x < HOUSE.x && dist(s, HOUSE) > HOUSE.r
+    && Math.abs(s.y - HOUSE.y) < HOUSE.r;
+}
+function bestStone(team, inHouseOnly = true) {
+  return G.stones.filter(s => s.live && s.team === team && (!inHouseOnly || dist(s, HOUSE) <= HOUSE.r + STONE_R))
+    .sort((a, b) => dist(a, HOUSE) - dist(b, HOUSE))[0] || null;
+}
+function callTarget(team = G.turn) {
+  const oppBest = bestStone(1 - team);
+  const ownBest = bestStone(team, false);
+  switch (CALLS[G.call].id) {
+    case 'guard': {
+      const shot = bestStone(team) || oppBest;
+      return { x: HOUSE.x - HOUSE.r - 78, y: shot ? shot.y : HOUSE.y, label: 'guard here' };
+    }
+    case 'takeout':
+      return oppBest ? { x: oppBest.x, y: oppBest.y, label: 'take it out' }
+        : { x: HOUSE.x, y: HOUSE.y, label: 'no target — draw' };
+    case 'freeze':
+      return oppBest ? { x: oppBest.x - STONE_R * 2 - 4, y: oppBest.y, label: 'freeze on it' }
+        : { x: HOUSE.x, y: HOUSE.y, label: 'no target — draw' };
+    case 'raise':
+      return ownBest && dist(ownBest, HOUSE) > 30
+        ? { x: ownBest.x, y: ownBest.y, label: 'raise it in' }
+        : { x: HOUSE.x, y: HOUSE.y, label: 'no stone to raise — draw' };
+    default:
+      return { x: HOUSE.x, y: HOUSE.y, label: 'the button' };
+  }
+}
+function selectCall(i, autoAim = true) {
+  G.call = i;
+  if (!autoAim || G.screen !== 'play' || G.phase !== 'aim') return;
+  if (G.mode === 'ai' && G.turn === 1) return;
+  const t = callTarget();
+  const d = Math.hypot(t.x - HACK.x, t.y - HACK.y);
+  const factor = { draw: 1.0, guard: 1.0, takeout: 1.28, freeze: 1.03, raise: 1.12 }[CALLS[i].id];
+  G.spin = t.y > HOUSE.y + 12 ? -1 : 1;
+  G.aimAngle = Math.atan2(t.y - HACK.y, t.x - HACK.x) + G.spin * 0.028;
+  G.aimPower = Math.max(0.08, Math.min(1, (Math.sqrt(2 * FRICTION * d) * factor - 240) / 430));
+  say(`${CALLS[i].name} called — ${CALLS[i].desc}.`, 2.4);
+}
+function judgeCall() {
+  const p = G.pendingCall;
+  G.pendingCall = null;
+  if (!p || p.team !== 0 && G.mode === 'ai') return;
+  const last = G.stones[G.stones.length - 1];
+  let hit = false, note = '';
+  const cm = px => Math.round(px * CM_PER_PX);
+  switch (p.id) {
+    case 'draw':
+      hit = !!(last && last.live && dist(last, HOUSE) <= HOUSE.r);
+      note = last && last.live ? `${cm(dist(last, HOUSE))}cm from the button` : 'stone lost';
+      break;
+    case 'guard':
+      hit = !!(last && inGuardZone(last));
+      note = hit ? 'guard set' : 'not guarding the house';
+      break;
+    case 'takeout': {
+      const t = p.target;
+      hit = !t || !t.live || dist(t, HOUSE) > HOUSE.r;
+      note = hit ? 'their stone is gone' : 'their stone still counts';
+      break;
+    }
+    case 'freeze':
+      hit = !!(last && last.live && p.target && dist(last, p.target) < STONE_R * 2 + 26);
+      note = last && p.target ? `${cm(Math.max(0, dist(last, p.target) - STONE_R * 2))}cm gap` : 'no freeze';
+      break;
+    case 'raise': {
+      const t = p.target;
+      hit = !!(t && t.live && dist(t, HOUSE) < p.targetDist - 24);
+      note = t && t.live ? `raised to ${cm(dist(t, HOUSE))}cm` : 'raise missed';
+      break;
+    }
+  }
+  const st = G.callStats[p.index];
+  st.att++; if (hit) st.hit++;
+  G.callResult = `${hit ? '✓' : '✗'} ${CALLS[p.index].name} ${hit ? 'made' : 'missed'} — ${note}`
+    + (G.lastSweepSavedCm > 4 ? ` · sweep saved ~${G.lastSweepSavedCm}cm` : '');
+  if (hit) { blip(740, 0.14, 0.12); setTimeout(() => blip(990, 0.2, 0.12), 110); }
+}
+function enforceFreeGuard() {
+  // First four stones of the end: opponent guards cannot be removed.
+  // Simplified ruling — the guard is restored and the thrown stone is removed.
+  if (!G.preThrow || G.preThrow.totalThrown > 4) return false;
+  const last = G.stones[G.stones.length - 1];
+  for (const pre of G.preThrow.stones) {
+    if (pre.s.team === G.preThrow.team || !pre.guard) continue;
+    if (!pre.s.live || !inGuardZone(pre.s)) {
+      pre.s.live = true; pre.s.x = pre.x; pre.s.y = pre.y; pre.s.vx = 0; pre.s.vy = 0;
+      if (last && last !== pre.s) { last.live = false; last.vx = 0; last.vy = 0; }
+      say('Free-guard rule! Guards are protected for the first four stones — guard restored, thrown stone removed.', 4.2);
+      blip(240, 0.25, 0.16, 'square');
+      return true;
+    }
+  }
+  return false;
+}
+function measuredFinish() {
+  return G.stones.filter(s => s.live && dist(s, HOUSE) <= HOUSE.r)
+    .sort((a, b) => dist(a, HOUSE) - dist(b, HOUSE))
+    .slice(0, 3)
+    .map(s => ({ team: s.team, cm: Math.round(dist(s, HOUSE) * CM_PER_PX) }));
+}
+function chargedCoverage() {
+  // Share of the playing lane covered by charged ice, sampled on a grid.
+  if (!G.brushTrail.length) return 0;
+  let hit = 0, total = 0;
+  for (let x = HOG_X; x < HOUSE.x + HOUSE.r; x += 46) {
+    for (let y = HOUSE.y - HOUSE.r; y <= HOUSE.y + HOUSE.r; y += 46) {
+      total++;
+      if (G.brushTrail.some(t => Math.hypot(x - t.x, y - t.y) < t.width)) hit++;
+    }
+  }
+  return total ? hit / total : 0;
+}
+function winChanceRed() {
+  const diff = G.score[0] - G.score[1];
+  const endsLeft = Math.max(0, G.totalEnds - G.end + (G.screen === 'play' ? 1 : 0));
+  const shot = scoreEnd();
+  let edge = diff * 1.15 + (G.hammer === 0 ? 0.35 : -0.35)
+    + (shot.team === 0 ? shot.points * 0.4 : shot.team === 1 ? -shot.points * 0.4 : 0);
+  if (endsLeft === 0) return diff > 0 ? 100 : diff < 0 ? 0 : 50;
+  return Math.round(100 / (1 + Math.exp(-edge / Math.sqrt(endsLeft))));
+}
+function coachTip() {
+  const shot = scoreEnd();
+  const cov = Math.round(chargedCoverage() * 100);
+  const stonesThrown = G.thrown[0] + G.thrown[1];
+  if (stonesThrown < 4 && bestStone(G.turn)) return 'Coach: your stone is shot — call Guard (2) and hide it. Free guards are protected.';
+  if (shot.team === 1 - G.turn && shot.points >= 2) return 'Coach: they lie 2 — Takeout (3) their shot stone before it grows.';
+  if (shot.team === 1 - G.turn) return 'Coach: Freeze (4) on their shot stone, or Takeout (3) if you have the weight.';
+  if (cov > 22) return `Coach: charged ice covers ${cov}% of the lane — ride the glow, take weight off.`;
+  if (G.hammer === G.turn && stonesLeft(G.turn) === 1) return 'Coach: hammer stone — Draw (1) for the win, sweep hard to charge the line.';
+  return 'Coach: sweep early to charge a glowing highway for your later stones.';
 }
 function stonesLeft(team) { return STONES_PER_END - G.thrown[team]; }
 function currentStonePos() { return { x: HACK.x, y: HACK.y }; }
 
 function throwStone(team, angle, power, spin) {
+  // Snapshot for free-guard ruling and shot-call judging.
+  G.preThrow = {
+    team, totalThrown: G.thrown[0] + G.thrown[1] + 1,
+    stones: G.stones.map(s => ({ s, x: s.x, y: s.y, guard: inGuardZone(s) })),
+  };
+  const target = CALLS[G.call].id === 'raise' ? bestStone(team, false) : bestStone(1 - team);
+  G.pendingCall = {
+    index: G.call, id: CALLS[G.call].id, team, target,
+    targetDist: target ? dist(target, HOUSE) : 0,
+  };
+  G.sweepSavedPx = 0;
   const speed = 240 + power * 430;
+  // Where this stone would stop with no sweeping and no charged ice.
+  G.throwDir = { x: Math.cos(angle), y: Math.sin(angle) };
+  G.noSweepDist = speed * speed / (2 * FRICTION);
   const s = {
     x: HACK.x, y: HACK.y,
     vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
@@ -154,16 +341,22 @@ function planAiShot() {
     .sort((a, b) => dist(a, HOUSE) - dist(b, HOUSE));
   const yellows = G.stones.filter(s => s.team === 1 && dist(s, HOUSE) < HOUSE.r + STONE_R)
     .sort((a, b) => dist(a, HOUSE) - dist(b, HOUSE));
+  const lvl = AI_LEVELS[G.aiLevel];
   let tx = HOUSE.x + (Math.random() * 70 - 35), ty = HOUSE.y + (Math.random() * 90 - 45), takeout = false;
-  if (reds.length && (!yellows.length || dist(reds[0], HOUSE) < dist(yellows[0], HOUSE))) {
+  if (reds.length && (!yellows.length || dist(reds[0], HOUSE) < dist(yellows[0], HOUSE))
+      && Math.random() < lvl.takeout) {
     tx = reds[0].x; ty = reds[0].y; takeout = true;
+  } else if (yellows.length && G.aiLevel === 2 && Math.random() < 0.6) {
+    // Champion guards its shot stone.
+    tx = HOUSE.x - HOUSE.r - 78; ty = yellows[0].y;
   }
   const dx = tx - HACK.x, dy = ty - HACK.y;
   const d = Math.hypot(dx, dy);
   const spin = dy > 10 ? -1 : 1;
   // Aim off-line to allow for curl, pick speed from friction maths + margin.
-  const angle = Math.atan2(dy, dx) + spin * 0.028 + (Math.random() - 0.5) * 0.012;
-  const want = Math.sqrt(2 * FRICTION * d) * (takeout ? 1.22 : 1.015) * (0.985 + Math.random() * 0.03);
+  const angle = Math.atan2(dy, dx) + spin * 0.028 + (Math.random() - 0.5) * 2 * lvl.err;
+  const want = Math.sqrt(2 * FRICTION * d) * (takeout ? 1.22 : 1.015)
+    * (1 + (Math.random() - 0.5) * 2 * lvl.powerErr);
   const power = Math.max(0.08, Math.min(1, (want - 240) / 430));
   return { angle, power, spin };
 }
@@ -191,6 +384,8 @@ function stepPhysics(dt) {
       }
       const baseFriction = sweeping ? FRICTION - (FRICTION - SWEPT_FRICTION) * G.sweep : FRICTION;
       const friction = baseFriction * (1 - 0.45 * charge);
+      // Estimated extra carry bought by sweeping + charged ice, in px.
+      if (sweeping && speed > 30) G.sweepSavedPx += ((FRICTION - friction) / FRICTION) * speed * dt * 0.32;
       // Curl: lateral acceleration, stronger as the stone slows.
       const curl = s.spin * 26 * Math.min(1, 190 / Math.max(speed, 60)) * (1 - 0.55 * charge);
       const px = -s.vy / speed, py = s.vx / speed;
@@ -238,12 +433,17 @@ function stepPhysics(dt) {
           const impulse = -(1 + RESTITUTION) * vn / 2;
           a.vx -= impulse * nx; a.vy -= impulse * ny;
           b.vx += impulse * nx; b.vy += impulse * ny;
-          clack(Math.min(0.55, Math.abs(vn) / 420));
-          for (let k = 0; k < 8; k++) {
+          const hitPower = Math.abs(vn);
+          clack(Math.min(0.6, hitPower / 380));
+          if (hitPower > 130) blip(180 + hitPower * 0.7, 0.12, 0.1, 'triangle');
+          const burst = Math.min(26, 8 + Math.floor(hitPower / 14));
+          for (let k = 0; k < burst; k++) {
+            const ang = Math.random() * Math.PI * 2, sp = 40 + Math.random() * hitPower * 0.55;
             G.particles.push({
               x: (a.x + b.x) / 2, y: (a.y + b.y) / 2,
-              vx: (Math.random() - 0.5) * 150, vy: (Math.random() - 0.5) * 150,
-              life: 0.35 + Math.random() * 0.3, r: 1.4 + Math.random() * 2.2,
+              vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp,
+              life: 0.35 + Math.random() * 0.45, r: 1.4 + Math.random() * 2.6,
+              color: k % 3 === 0 ? '125,255,196' : '255,255,255',
             });
           }
         }
@@ -268,19 +468,28 @@ function afterThrow() {
   // Hog-line rule, simplified: a thrown stone that stops short of the far
   // hog line without touching another stone is removed.
   const last = G.stones[G.stones.length - 1];
-  if (last && last.live && last.x < HOUSE.x - HOUSE.r - 130) {
+  if (last && last.live && last.x < HOG_X) {
     const touched = G.stones.some(s => s !== last && s.live && dist(s, last) < STONE_R * 2 + 3);
     if (!touched) { last.live = false; say('Short of the hog line — stone removed.', 2.4); }
   }
+  // Final saved distance: actual travel along the throw line vs no-sweep stop.
+  if (last && G.throwDir) {
+    const travelled = (last.x - HACK.x) * G.throwDir.x + (last.y - HACK.y) * G.throwDir.y;
+    G.lastSweepSavedCm = Math.max(0, Math.round((travelled - G.noSweepDist) * CM_PER_PX));
+  } else G.lastSweepSavedCm = Math.round(G.sweepSavedPx * CM_PER_PX);
+  const guardRuled = enforceFreeGuard();
+  if (!guardRuled) judgeCall(); else G.pendingCall = null;
+  G.preThrow = null;
   if (stonesLeft(0) === 0 && stonesLeft(1) === 0) {
     const { team, points } = scoreEnd();
     G.lastScored = { team, points };
+    G.measured = measuredFinish();
     if (team >= 0) {
       G.score[team] += points;
       G.hammer = 1 - team;
     }
     G.endScores.push(team >= 0 ? [team === 0 ? points : 0, team === 1 ? points : 0] : [0, 0]);
-    G.screen = G.end >= TOTAL_ENDS ? 'matchOver' : 'endSummary';
+    G.screen = G.end >= G.totalEnds ? 'matchOver' : 'endSummary';
     if (G.screen === 'matchOver') {
       const w = G.score[0] === G.score[1] ? -1 : (G.score[0] > G.score[1] ? 0 : 1);
       say(w < 0 ? 'A tied match — honours even on the ice.' : `${TEAM[w].name} wins the match ${G.score[w]}–${G.score[1 - w]}!`, 6);
@@ -291,8 +500,11 @@ function afterThrow() {
     }
     return;
   }
-  G.turn = 1 - G.turn;
-  if (stonesLeft(G.turn) === 0) G.turn = 1 - G.turn;
+  if (G.mode === 'practice') G.turn = 0;
+  else {
+    G.turn = 1 - G.turn;
+    if (stonesLeft(G.turn) === 0) G.turn = 1 - G.turn;
+  }
   G.phase = 'aim';
   G.aimAngle = 0; G.spin = 1;
   maybeAiTurn();
@@ -306,11 +518,31 @@ function toWorld(e) {
   return { x: (px - view.ox) / view.scale, y: (py - view.oy) / view.scale };
 }
 let lastPointer = null, lastPointerT = 0, spaceHeld = false;
+function callButtonRect(i) { return { x: 330 + i * 188, y: 762, w: 178, h: 24 }; }
+function titleButtonRect(i) { return { x: 500, y: 452 + i * 56, w: 600, h: 46 }; }
+const TITLE_MENU = [
+  { label: () => `▶  Match vs Computer — ${AI_LEVELS[G.aiLevel].name}  (4 ends)`, act: () => { G.mode = 'ai'; G.demo = false; resetMatch(); } },
+  { label: () => `▶  Demo quick match — ${AI_LEVELS[G.aiLevel].name}  (2 ends)`, act: () => { G.mode = 'ai'; G.demo = true; resetMatch(); } },
+  { label: () => '▶  Practice ice — call shots, charge the glow', act: () => { G.mode = 'practice'; G.demo = false; resetMatch(); } },
+  { label: () => '▶  Two players, one sheet  (4 ends)', act: () => { G.mode = 'two'; G.demo = false; resetMatch(); } },
+  { label: () => `Opponent: ${AI_LEVELS[G.aiLevel].name}  —  click / press 7·8·9 to change`, act: () => { G.aiLevel = (G.aiLevel + 1) % 3; } },
+];
+function inRect(p, r) { return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h; }
 canvas.addEventListener('pointerdown', e => {
   ensureAudio();
   const p = toWorld(e);
   lastPointer = p; lastPointerT = performance.now();
-  if (G.screen === 'title') { resetMatch(); return; }
+  if (G.screen === 'title') {
+    for (let i = 0; i < TITLE_MENU.length; i++) {
+      if (inRect(p, titleButtonRect(i))) { TITLE_MENU[i].act(); return; }
+    }
+    return;
+  }
+  if (G.screen === 'play' && G.phase === 'aim' && !(G.mode === 'ai' && G.turn === 1)) {
+    for (let i = 0; i < CALLS.length; i++) {
+      if (inRect(p, callButtonRect(i))) { selectCall(i); return; }
+    }
+  }
   if (G.screen === 'endSummary') { G.end++; G.screen = 'play'; startEnd(); return; }
   if (G.screen === 'matchOver') { G.screen = 'title'; return; }
   if (G.paused) { G.paused = false; return; }
@@ -350,8 +582,13 @@ addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
   if (k === ' ') { spaceHeld = true; e.preventDefault(); }
   if (G.screen === 'title') {
-    if (k === '1') G.mode = 'ai';
-    if (k === '2') G.mode = 'two';
+    if (k === '1') { G.mode = 'ai'; G.demo = false; }
+    if (k === '2') { G.mode = 'two'; G.demo = false; }
+    if (k === '3') { G.mode = 'ai'; G.demo = true; }
+    if (k === '4') { G.mode = 'practice'; G.demo = false; }
+    if (k === '7') G.aiLevel = 0;
+    if (k === '8') G.aiLevel = 1;
+    if (k === '9') G.aiLevel = 2;
     if (k === 'enter' || k === ' ') resetMatch();
     return;
   }
@@ -361,6 +598,8 @@ addEventListener('keydown', e => {
   if (G.screen === 'endSummary' && (k === 'enter' || k === ' ')) { G.end++; G.screen = 'play'; startEnd(); }
   if (G.screen === 'matchOver' && k === 'enter') G.screen = 'title';
   if (G.phase === 'aim' && G.screen === 'play') {
+    const callIdx = CALLS.findIndex(c => c.key === k);
+    if (callIdx >= 0 && !(G.mode === 'ai' && G.turn === 1)) selectCall(callIdx);
     if (k === 'arrowleft') G.aimAngle -= 0.006;
     if (k === 'arrowright') G.aimAngle += 0.006;
     if (k === 'arrowup') G.aimPower = Math.min(1, G.aimPower + 0.02);
@@ -490,13 +729,19 @@ function drawSheet() {
   ctx.fillStyle = '#33475e';
   roundRect(HACK.x - 34, HACK.y - 44, 15, 34, 5); ctx.fill();
   roundRect(HACK.x - 34, HACK.y + 10, 15, 34, 5); ctx.fill();
-  // Brush trail: swept, polished ice shines brighter.
+  // Charged ice: aurora glow that pulses and lasts the whole end.
   for (const t of G.brushTrail) {
+    const pulse = 0.72 + 0.28 * Math.sin(G.time * 3.2 + t.x * 0.012 + t.y * 0.02);
+    const a = Math.min(1, t.life) * (t.charge || 0.5) * pulse;
     ctx.save();
     ctx.translate(t.x, t.y); ctx.rotate(t.angle);
-    ctx.fillStyle = `rgba(255,255,255,${0.34 * t.life})`;
-    ctx.beginPath(); ctx.ellipse(0, 0, 30, t.width / 2, 0, 0, 7); ctx.fill();
-    ctx.strokeStyle = `rgba(120,190,240,${0.35 * t.life})`;
+    ctx.fillStyle = `rgba(80,255,180,${0.20 * a})`;
+    ctx.beginPath(); ctx.ellipse(0, 0, 38, t.width * 0.72, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = `rgba(120,220,255,${0.26 * a})`;
+    ctx.beginPath(); ctx.ellipse(0, 0, 31, t.width / 2, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = `rgba(210,150,255,${0.16 * a})`;
+    ctx.beginPath(); ctx.ellipse(0, 0, 22, t.width / 3, 0, 0, 7); ctx.fill();
+    ctx.strokeStyle = `rgba(255,255,255,${0.4 * a})`;
     ctx.lineWidth = 2;
     for (let i = -2; i <= 2; i++) {
       ctx.beginPath(); ctx.moveTo(-26, i * t.width / 6); ctx.lineTo(26, i * t.width / 6); ctx.stroke();
@@ -576,8 +821,13 @@ function drawHud() {
   ctx.fillStyle = 'rgba(7,22,40,0.88)';
   roundRect(80, 24, 1440, 104, 18); ctx.fill();
   ctx.strokeStyle = 'rgba(130,200,255,0.4)'; ctx.lineWidth = 2; ctx.stroke();
-  text('AURORA STONES', 118, 58, 30, '#bfe6ff', 'left', 800);
-  text(G.mode === 'ai' ? 'You (Red) vs Computer (Yellow)' : 'Two players, one sheet', 118, 96, 19, '#7fb2d9', 'left', 600);
+  text('AURORA STONES', 118, 52, 29, '#bfe6ff', 'left', 800);
+  text(G.mode === 'practice' ? 'Practice ice'
+    : G.mode === 'ai' ? `You (Red) vs ${AI_LEVELS[G.aiLevel].name} (Yellow)${G.demo ? ' · Demo' : ''}`
+    : 'Two players, one sheet', 118, 84, 18, '#7fb2d9', 'left', 600);
+  // Ice report: how much of the lane is aurora-charged.
+  const cov = Math.round(chargedCoverage() * 100);
+  text(`Ice: ${cov}% charged${cov > 22 ? ' — ride the glow!' : ''}`, 118, 110, 16, cov > 0 ? '#7dffc4' : '#5f87a8', 'left', 700);
   // Team panels.
   for (let t = 0; t < 2; t++) {
     const x = 560 + t * 330;
@@ -598,21 +848,29 @@ function drawHud() {
     }
     if (G.hammer === t) text('🔨 HAMMER', x + 128, 58, 15, '#ffd76a', 'left', 800);
   }
-  text(`END ${Math.min(G.end, TOTAL_ENDS)} / ${TOTAL_ENDS}`, 1405, 58, 27, '#ffffff', 'center', 800);
+  text(`END ${Math.min(G.end, G.totalEnds)} / ${G.totalEnds}`, 1405, 50, 27, '#ffffff', 'center', 800);
   const shot = scoreEnd();
   text(shot.team < 0 ? 'House empty' : `${TEAM[shot.team].name} lying ${shot.points}`,
-    1405, 96, 19, shot.team < 0 ? '#7fb2d9' : TEAM[shot.team].light, 'center', 700);
+    1405, 82, 19, shot.team < 0 ? '#7fb2d9' : TEAM[shot.team].light, 'center', 700);
+  if (G.mode !== 'practice') {
+    const wp = winChanceRed();
+    text(`Win chance  Red ${wp}% · Yellow ${100 - wp}%`, 1405, 110, 16, '#8fc3e8', 'center', 700);
+  }
 
   // Bottom bar: instructions / message / meters.
   ctx.fillStyle = 'rgba(7,22,40,0.88)';
   roundRect(80, 788, 1440, 88, 18); ctx.fill();
   ctx.strokeStyle = 'rgba(130,200,255,0.4)'; ctx.lineWidth = 2; ctx.stroke();
-  if (G.messageT > 0 && G.message) text(G.message, 800, 818, 25, '#eaf6ff', 'center', 700);
+  if (G.messageT > 0 && G.message) text(G.message, 800, 818, 24, '#eaf6ff', 'center', 700);
+  else if (G.callResult) text(G.callResult, 800, 818, 21, '#7dffc4', 'center', 700);
   let hint = '';
   if (G.screen === 'play' && G.phase === 'aim') {
     hint = (G.mode === 'ai' && G.turn === 1) ? 'Yellow is lining up…'
-      : `Drag back & release to throw · A/D spin (${G.spin > 0 ? 'curls right ↷' : 'curls left ↶'}) · arrows fine-tune · Enter throws`;
-  } else if (G.phase === 'moving') hint = 'SWEEP! Mouse strokes or Space — sweeping charges the ice for later stones';
+      : `${coachTip()}  ·  Drag to throw · A/D spin · Enter throws`;
+  } else if (G.phase === 'moving') {
+    const saved = Math.round(G.sweepSavedPx * CM_PER_PX);
+    hint = `SWEEP! Mouse strokes or Space — sweeping charges the ice${saved > 2 ? ` · sweep saved ~${saved}cm` : ''}`;
+  }
   else if (G.screen === 'endSummary') hint = 'Click or press Enter for the next end';
   else if (G.screen === 'matchOver') hint = 'Click for the title screen · R restarts';
   text(hint, 800, 852, 20, '#8fc3e8', 'center', 600);
@@ -653,6 +911,21 @@ function drawHud() {
     roundRect(ax + 84, y - 9, 200 * Math.min(1, G.auroraCharge), 18, 9); ctx.fill();
     if (G.auroraCharge > 0.35) text('CHARGED!', ax + 84 + 100, y + 24, 15, '#7dffc4', 'center', 800);
   }
+  // Shot-call selector strip (keys 1-5 or click), with success rates.
+  if (G.screen === 'play') {
+    text('CALL', 300, 774, 15, '#8fc3e8', 'right', 800);
+    CALLS.forEach((c, i) => {
+      const r = callButtonRect(i);
+      const sel = G.call === i;
+      ctx.fillStyle = sel ? 'rgba(55,214,122,0.85)' : 'rgba(7,22,40,0.82)';
+      roundRect(r.x, r.y, r.w, r.h, 8); ctx.fill();
+      ctx.strokeStyle = sel ? '#bfffd9' : 'rgba(130,200,255,0.45)'; ctx.lineWidth = sel ? 2.5 : 1.5; ctx.stroke();
+      const st = G.callStats[i];
+      const rate = st.att ? ` ${Math.round(st.hit / st.att * 100)}%` : '';
+      text(`${c.key} ${c.name}${rate}`, r.x + r.w / 2, r.y + r.h / 2 + 1, 16,
+        sel ? '#06281a' : '#cfe9ff', 'center', 800);
+    });
+  }
 }
 
 function drawOverlayPanel(title, lines, accent = '#bfe6ff') {
@@ -683,6 +956,26 @@ function draw() {
       const end = pts[pts.length - 1];
       ctx.strokeStyle = TEAM[G.turn].main; ctx.lineWidth = 3;
       ctx.beginPath(); ctx.arc(end.x, end.y, STONE_R + 5, 0, 7); ctx.stroke();
+      // Projected landing, measured from the button.
+      const landCm = Math.round(dist(end, HOUSE) * CM_PER_PX);
+      ctx.fillStyle = 'rgba(7,22,40,0.85)';
+      roundRect(end.x - 74, end.y - STONE_R - 44, 148, 26, 8); ctx.fill();
+      text(`lands ~${landCm}cm`, end.x, end.y - STONE_R - 30, 16, '#bfe6ff', 'center', 800);
+    }
+    // Called-shot target marker.
+    if (!(G.mode === 'ai' && G.turn === 1)) {
+      const t = callTarget();
+      const pulse = 1 + 0.12 * Math.sin(G.time * 5);
+      ctx.strokeStyle = '#37d67a'; ctx.lineWidth = 3.5;
+      ctx.beginPath(); ctx.arc(t.x, t.y, (STONE_R + 9) * pulse, 0, 7); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(t.x - 12, t.y); ctx.lineTo(t.x + 12, t.y);
+      ctx.moveTo(t.x, t.y - 12); ctx.lineTo(t.x, t.y + 12);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(6,40,26,0.88)';
+      const label = `${CALLS[G.call].name}: ${t.label}`;
+      roundRect(t.x - 105, t.y + STONE_R + 14, 210, 28, 8); ctx.fill();
+      text(label, t.x, t.y + STONE_R + 29, 16, '#7dffc4', 'center', 800);
     }
     drawStone({ x: HACK.x, y: HACK.y, team: G.turn, angle: G.time * 0.4 }, true);
     if (G.drag) {
@@ -707,41 +1000,63 @@ function draw() {
     }
   }
   for (const p of G.particles) {
-    ctx.fillStyle = `rgba(255,255,255,${Math.min(0.9, p.life)})`;
+    ctx.fillStyle = `rgba(${p.color || '255,255,255'},${Math.min(0.9, p.life)})`;
     ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill();
   }
 
   drawHud();
 
   if (G.screen === 'title') {
-    drawOverlayPanel('AURORA STONES', [
-      'Curling under the northern lights',
-      '',
-      'Drag back and release to throw your stone.',
-      'Sweep to charge the ice with aurora light —',
-      'later stones ride the glow further and straighter.',
-      'to carry it further. Closest to the button scores.',
-      '',
-      G.mode === 'ai' ? '▶  1  Play vs Computer      2  Two players' : '   1  Play vs Computer    ▶  2  Two players',
-      'Click or press Enter to start · 4 ends · 8 stones each',
-    ]);
+    ctx.fillStyle = 'rgba(5,16,32,0.66)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(8,26,48,0.95)';
+    roundRect(330, 92, 940, 716, 28); ctx.fill();
+    ctx.strokeStyle = 'rgba(125,255,196,0.55)'; ctx.lineWidth = 3; ctx.stroke();
+    text('AURORA STONES', 800, 158, 62, '#bfe6ff', 'center', 800);
+    text('Sweep to charge the ice with aurora light —', 800, 212, 27, '#7dffc4', 'center', 700);
+    text('charged ice lasts the end, and later stones ride the glow further and straighter.', 800, 248, 21, '#eaf6ff', 'center', 600);
+    text('Call your shot:  1 Draw · 2 Guard · 3 Takeout · 4 Freeze · 5 Raise', 800, 292, 21, '#ffd76a', 'center', 700);
+    text('Free guards are protected for the first four stones. Closest stone wins — measured in cm.', 800, 326, 19, '#8fc3e8', 'center', 600);
+    text('Drag back & release to throw · sweep with mouse strokes or Space · A/D spin · arrows fine-tune', 800, 360, 19, '#8fc3e8', 'center', 600);
+    text('8 stones each per end · hammer to the team that did not score · P pause · M sound', 800, 392, 19, '#8fc3e8', 'center', 600);
+    TITLE_MENU.forEach((item, i) => {
+      const r = titleButtonRect(i);
+      const isLevel = i === TITLE_MENU.length - 1;
+      ctx.fillStyle = isLevel ? 'rgba(255,215,106,0.16)' : 'rgba(55,214,122,0.20)';
+      roundRect(r.x, r.y, r.w, r.h, 12); ctx.fill();
+      ctx.strokeStyle = isLevel ? 'rgba(255,215,106,0.6)' : 'rgba(125,255,196,0.55)';
+      ctx.lineWidth = 2; ctx.stroke();
+      text(item.label(), 800, r.y + r.h / 2 + 1, 22, '#eaf6ff', 'center', 700);
+    });
+    text('Keys 1-4 choose mode · 7/8/9 opponent · Enter starts', 800, 772, 17, '#5f87a8', 'center', 600);
   } else if (G.screen === 'endSummary') {
     const { team, points } = G.lastScored || { team: -1, points: 0 };
+    const measuredLines = G.measured.length
+      ? ['Measured finish — closest to the button:',
+         ...G.measured.map((m, i) => `${i + 1}. ${TEAM[m.team].name}  ${m.cm}cm`)]
+      : ['Measured finish: house empty'];
     drawOverlayPanel(`END ${G.end} COMPLETE`, [
       team < 0 ? 'Blank end — no score.' : `${TEAM[team].name} scores ${points} point${points === 1 ? '' : 's'}.`,
-      '',
-      `Red  ${G.score[0]}   —   ${G.score[1]}  Yellow`,
-      `Hammer: ${TEAM[G.hammer].name}`,
+      ...measuredLines,
+      `Red  ${G.score[0]}   —   ${G.score[1]}  Yellow   ·   Hammer: ${TEAM[G.hammer].name}`,
       '',
       'Click or press Enter for the next end',
     ], team < 0 ? '#bfe6ff' : TEAM[team].light);
   } else if (G.screen === 'matchOver') {
     const w = G.score[0] === G.score[1] ? -1 : (G.score[0] > G.score[1] ? 0 : 1);
     const rows = G.endScores.map((s, i) => `End ${i + 1}:   Red ${s[0]}  ·  Yellow ${s[1]}`);
+    const callLine = CALLS.map((c, i) => {
+      const st = G.callStats[i];
+      return st.att ? `${c.name} ${st.hit}/${st.att}` : null;
+    }).filter(Boolean).join(' · ');
+    const measuredLine = G.measured.length
+      ? `Final measured finish: ${G.measured.map(m => `${TEAM[m.team].name} ${m.cm}cm`).join(' · ')}`
+      : 'Final measured finish: house empty';
     drawOverlayPanel(w < 0 ? 'A TIED MATCH' : `${TEAM[w].name.toUpperCase()} WINS!`, [
       `Final score   Red  ${G.score[0]}  —  ${G.score[1]}  Yellow`,
-      '',
       ...rows,
+      measuredLine,
+      callLine ? `Your calls: ${callLine}` : '',
       '',
       'Click for the title screen',
     ], w < 0 ? '#bfe6ff' : TEAM[w].light);
