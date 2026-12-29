@@ -37,6 +37,51 @@ const TEAM = [
   { name: 'Red', main: '#e23b3b', dark: '#8f1d1d', light: '#ff8a7a' },
   { name: 'Yellow', main: '#f2b705', dark: '#9a7200', light: '#ffe27a' },
 ];
+// Ice conditions: one is rolled per end. friction scales base friction,
+// decay scales how fast aurora charge fades, charge scales trail strength.
+const ICE_CONDITIONS = [
+  { id: 'pristine', name: 'Pristine Pebble', friction: 1, decay: 1, charge: 1, note: 'true ice, honest curl' },
+  { id: 'frosty', name: 'Frosty', friction: 1.18, decay: 0.7, charge: 0.85, note: 'heavy ice — throw firmer, glow lasts longer' },
+  { id: 'slick', name: 'Slick', friction: 0.82, decay: 1.5, charge: 1.1, note: 'fast ice — ease off, glow fades sooner' },
+  { id: 'storm', name: 'Aurora Storm', friction: 0.94, decay: 0.45, charge: 1.45, note: 'the sky is charging the sheet — ride the glow!' },
+];
+// Tactical puzzles: one stone, one job. Stones are [x-off, y-off, team]
+// relative to the house centre. judge() returns 0..3 stars.
+const PUZZLES = [
+  { name: 'Guard the Shot', goal: 'Park a guard in front of your shot stone',
+    stones: [[-30, 20, 0], [70, -80, 1]],
+    judge: (s) => inGuardZone(s) && Math.abs(s.y - (HOUSE.y + 20)) < 90 ? (Math.abs(s.y - (HOUSE.y + 20)) < 40 ? 3 : 2) : (inGuardZone(s) ? 1 : 0) },
+  { name: 'Clear the House', goal: 'Take their shot stone out of the house',
+    stones: [[-20, 10, 1], [90, 70, 1], [-260, -70, 0]],
+    judge: (s, before) => {
+      const t = before[0];
+      return !t.live || dist(t, HOUSE) > HOUSE.r ? (s.live && dist(s, HOUSE) <= HOUSE.r ? 3 : 2) : 0;
+    } },
+  { name: 'Freeze On It', goal: 'Stop touching their shot stone',
+    stones: [[-15, -25, 1], [85, 60, 0]],
+    judge: (s, before) => {
+      const d = dist(s, before[0]);
+      return d < STONE_R * 2 + 14 ? 3 : d < STONE_R * 2 + 55 ? 2 : d < STONE_R * 2 + 110 ? 1 : 0;
+    } },
+  { name: 'Raise It In', goal: 'Tap your stone closer to the button',
+    stones: [[-150, 30, 0], [40, -60, 1]],
+    judge: (s, before) => {
+      const moved = before[0].startDist - dist(before[0], HOUSE);
+      return moved > 95 ? 3 : moved > 55 ? 2 : moved > 18 ? 1 : 0;
+    } },
+  { name: 'Ride the Glow', goal: 'Use the charged lane to reach the button',
+    stones: [[95, -95, 1]], glowLane: true,
+    judge: (s) => {
+      const cm = dist(s, HOUSE) * CM_PER_PX;
+      return cm < 45 ? 3 : cm < 95 ? 2 : cm < 170 ? 1 : 0;
+    } },
+  { name: 'Last Stone Wins', goal: 'Down 1, last stone: score 2 to steal the end',
+    stones: [[-35, 15, 1], [55, 55, 1], [-95, -75, 0]],
+    judge: (s) => {
+      const sc = scoreEnd();
+      return sc.team === 0 && sc.points >= 2 ? 3 : sc.team === 0 ? 2 : bestStone(0) === s ? 1 : 0;
+    } },
+];
 
 let view = { scale: 1, ox: 0, oy: 0 };
 function resize() {
@@ -134,7 +179,33 @@ const G = {
   sweepSavedPx: 0,        // estimated extra carry from sweeping this stone
   lastSweepSavedCm: 0,
   measured: [],           // closest stones to the button, in cm, at end finish
+  ice: ICE_CONDITIONS[0], // rolled per end
+  iceIndex: 0,
+  help: false,            // H overlay
+  releaseT: 0,            // delivery animation timer after a throw
+  puzzle: -1,             // active puzzle index, -1 = none
+  puzzleStars: PUZZLES.map(() => 0),
+  puzzleResult: '',
+  ladder: [false, false, false], // AI levels beaten (championship ladder)
 };
+function iceFriction() { return FRICTION * G.ice.friction; }
+// Ladder + puzzle stars persist where storage exists (file:// may refuse).
+function saveProgress() {
+  try {
+    localStorage.setItem('aurora-stones-progress',
+      JSON.stringify({ ladder: G.ladder, stars: G.puzzleStars }));
+  } catch { /* memory only */ }
+}
+function loadProgress() {
+  try {
+    const d = JSON.parse(localStorage.getItem('aurora-stones-progress') || 'null');
+    if (d) {
+      if (Array.isArray(d.ladder)) G.ladder = d.ladder.map(Boolean);
+      if (Array.isArray(d.stars)) G.puzzleStars = PUZZLES.map((_, i) => d.stars[i] | 0);
+    }
+  } catch { /* memory only */ }
+}
+loadProgress();
 
 function announce(text) { statusEl.textContent = text; }
 function say(text, seconds = 3.2) { G.message = text; G.messageT = seconds; announce(text); }
@@ -149,14 +220,59 @@ function resetMatch() {
 }
 function startEnd() {
   G.stones = []; G.thrown = [0, 0]; G.brushTrail = []; G.particles = []; G.auroraCharge = 0; G.auroraSeen = false;
+  // Roll the ice for this end (practice keeps the chosen sheet).
+  if (G.mode !== 'practice' && G.puzzle < 0) G.iceIndex = Math.floor(Math.random() * ICE_CONDITIONS.length);
+  G.ice = ICE_CONDITIONS[G.iceIndex];
   G.pendingCall = null; G.preThrow = null; G.sweepSavedPx = 0;
   G.turn = 1 - G.hammer;
   if (G.mode === 'practice') { G.turn = 0; G.thrown[1] = STONES_PER_END; }
   G.phase = 'aim'; G.aimAngle = 0; G.aimPower = 0.52; G.spin = 1; G.drag = null;
   say(G.mode === 'practice'
-    ? 'Practice ice — call a shot with keys 1-5, sweep to charge the glow.'
-    : `End ${G.end} of ${G.totalEnds} — ${TEAM[G.turn].name} to throw. ${TEAM[G.hammer].name} has the hammer.`);
+    ? `Practice ice (${G.ice.name}) — keys 1-5 call, I changes ice, sweep to charge the glow.`
+    : `End ${G.end} of ${G.totalEnds} · Ice: ${G.ice.name} — ${G.ice.note}. ${TEAM[G.turn].name} to throw, ${TEAM[G.hammer].name} has the hammer.`, 4.2);
   maybeAiTurn();
+}
+
+// ---- tactical puzzles: one stone, one job, star rating ----
+function startPuzzle(i) {
+  const pz = PUZZLES[i];
+  G.puzzle = i; G.mode = 'practice'; G.demo = false;
+  G.screen = 'play'; G.end = 1; G.totalEnds = 1; G.hammer = 0;
+  G.score = [0, 0]; G.endScores = []; G.callResult = ''; G.puzzleResult = '';
+  G.iceIndex = pz.glowLane ? 3 : 0; G.ice = ICE_CONDITIONS[G.iceIndex];
+  startEnd();
+  G.puzzle = i; // startEnd keeps puzzle ice; restore index for judging
+  G.stones = pz.stones.map(([dx, dy, team]) => ({
+    x: HOUSE.x + dx, y: HOUSE.y + dy, vx: 0, vy: 0, team,
+    spin: 1, angle: dx * 0.01, live: true, startDist: Math.hypot(dx, dy),
+  }));
+  G.puzzleBefore = G.stones.slice();
+  if (pz.glowLane) {
+    // A pre-charged aurora lane curving into the house.
+    for (let k = 0; k < 46; k++) {
+      const t = k / 45;
+      G.brushTrail.push({
+        x: HACK.x + 190 + t * (HOUSE.x - HACK.x - 210),
+        y: HOUSE.y + 118 - t * 118 + Math.sin(t * 5.2) * 16,
+        life: 1, width: 62, angle: -0.11, charge: 1,
+      });
+    }
+  }
+  G.thrown = [STONES_PER_END - 1, STONES_PER_END];
+  G.turn = 0; G.phase = 'aim';
+  say(`Puzzle ${i + 1}/${PUZZLES.length}: ${pz.name} — ${pz.goal}. One stone.`, 5);
+}
+function judgePuzzle(thrownStone) {
+  const pz = PUZZLES[G.puzzle];
+  if (!pz || !thrownStone) return;
+  const stars = Math.max(0, Math.min(3, pz.judge(thrownStone, G.puzzleBefore || [])));
+  G.puzzleStars[G.puzzle] = Math.max(G.puzzleStars[G.puzzle], stars);
+  saveProgress();
+  G.puzzleResult = stars
+    ? `${'★'.repeat(stars)}${'☆'.repeat(3 - stars)}  ${pz.name} solved!`
+    : `☆☆☆  ${pz.name} missed — ${pz.goal}.`;
+  say(`${G.puzzleResult}  Click for the next puzzle, R for the menu.`, 6);
+  if (stars) { blip(660, 0.2, 0.15); setTimeout(() => blip(990, 0.3, 0.15), 140); }
 }
 
 // ---- shot calls, free guard, measured finish, coach ----
@@ -199,7 +315,7 @@ function selectCall(i, autoAim = true) {
   const factor = { draw: 1.0, guard: 1.0, takeout: 1.28, freeze: 1.03, raise: 1.12 }[CALLS[i].id];
   G.spin = t.y > HOUSE.y + 12 ? -1 : 1;
   G.aimAngle = Math.atan2(t.y - HACK.y, t.x - HACK.x) + G.spin * 0.028;
-  G.aimPower = Math.max(0.08, Math.min(1, (Math.sqrt(2 * FRICTION * d) * factor - 240) / 430));
+  G.aimPower = Math.max(0.08, Math.min(1, (Math.sqrt(2 * iceFriction() * d) * factor - 240) / 430));
   say(`${CALLS[i].name} called — ${CALLS[i].desc}.`, 2.4);
 }
 function judgeCall() {
@@ -314,7 +430,8 @@ function throwStone(team, angle, power, spin) {
   const speed = 240 + power * 430;
   // Where this stone would stop with no sweeping and no charged ice.
   G.throwDir = { x: Math.cos(angle), y: Math.sin(angle) };
-  G.noSweepDist = speed * speed / (2 * FRICTION);
+  G.noSweepDist = speed * speed / (2 * iceFriction());
+  G.releaseT = 0.45; // delivery animation: ring + crouch at the hack
   const s = {
     x: HACK.x, y: HACK.y,
     vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
@@ -355,7 +472,7 @@ function planAiShot() {
   const spin = dy > 10 ? -1 : 1;
   // Aim off-line to allow for curl, pick speed from friction maths + margin.
   const angle = Math.atan2(dy, dx) + spin * 0.028 + (Math.random() - 0.5) * 2 * lvl.err;
-  const want = Math.sqrt(2 * FRICTION * d) * (takeout ? 1.22 : 1.015)
+  const want = Math.sqrt(2 * iceFriction() * d) * (takeout ? 1.22 : 1.015)
     * (1 + (Math.random() - 0.5) * 2 * lvl.powerErr);
   const power = Math.max(0.08, Math.min(1, (want - 240) / 430));
   return { angle, power, spin };
@@ -382,10 +499,12 @@ function stepPhysics(dt) {
         G.auroraCharge = charge;
         if (charge > 0.35 && !G.auroraSeen) { G.auroraSeen = true; say('Aurora charge! Charged ice carries the stone further and straightens its curl.', 3.4); }
       }
-      const baseFriction = sweeping ? FRICTION - (FRICTION - SWEPT_FRICTION) * G.sweep : FRICTION;
-      const friction = baseFriction * (1 - 0.45 * charge);
+      const baseFriction = sweeping
+        ? iceFriction() - (iceFriction() - SWEPT_FRICTION * G.ice.friction) * G.sweep
+        : iceFriction();
+      const friction = baseFriction * (1 - 0.45 * charge * G.ice.charge);
       // Estimated extra carry bought by sweeping + charged ice, in px.
-      if (sweeping && speed > 30) G.sweepSavedPx += ((FRICTION - friction) / FRICTION) * speed * dt * 0.32;
+      if (sweeping && speed > 30) G.sweepSavedPx += ((iceFriction() - friction) / iceFriction()) * speed * dt * 0.32;
       // Curl: lateral acceleration, stronger as the stone slows.
       const curl = s.spin * 26 * Math.min(1, 190 / Math.max(speed, 60)) * (1 - 0.55 * charge);
       const px = -s.vy / speed, py = s.vx / speed;
@@ -400,7 +519,7 @@ function stepPhysics(dt) {
       if (sweeping && G.sweep > 0.12 && speed > 40) {
         const fx = s.x + (s.vx / speed) * (STONE_R + 16);
         const fy = s.y + (s.vy / speed) * (STONE_R + 16);
-        G.brushTrail.push({ x: fx, y: fy, life: 1, width: 30 + G.sweep * 34, angle: Math.atan2(s.vy, s.vx), charge: 0.35 + G.sweep * 0.65 });
+        G.brushTrail.push({ x: fx, y: fy, life: 1, width: 30 + G.sweep * 34, angle: Math.atan2(s.vy, s.vx), charge: Math.min(1.2, (0.35 + G.sweep * 0.65) * G.ice.charge) });
         if (Math.random() < 0.75) {
           G.particles.push({
             x: fx + (Math.random() - 0.5) * 44, y: fy + (Math.random() - 0.5) * 44,
@@ -480,6 +599,11 @@ function afterThrow() {
   const guardRuled = enforceFreeGuard();
   if (!guardRuled) judgeCall(); else G.pendingCall = null;
   G.preThrow = null;
+  if (G.puzzle >= 0) {
+    judgePuzzle(last);
+    G.screen = 'puzzleDone';
+    return;
+  }
   if (stonesLeft(0) === 0 && stonesLeft(1) === 0) {
     const { team, points } = scoreEnd();
     G.lastScored = { team, points };
@@ -492,6 +616,13 @@ function afterThrow() {
     G.screen = G.end >= G.totalEnds ? 'matchOver' : 'endSummary';
     if (G.screen === 'matchOver') {
       const w = G.score[0] === G.score[1] ? -1 : (G.score[0] > G.score[1] ? 0 : 1);
+      // Championship ladder: beating an AI level ticks it off for good.
+      if (w === 0 && G.mode === 'ai' && !G.demo && !G.ladder[G.aiLevel]) {
+        G.ladder[G.aiLevel] = true; saveProgress();
+        G.ladderNote = G.ladder.every(Boolean)
+          ? '🏆 CHAMPION — you beat Rookie, Pro and Champion!'
+          : `Ladder: ${AI_LEVELS[G.aiLevel].name} beaten (${G.ladder.filter(Boolean).length}/3)`;
+      } else G.ladderNote = '';
       say(w < 0 ? 'A tied match — honours even on the ice.' : `${TEAM[w].name} wins the match ${G.score[w]}–${G.score[1 - w]}!`, 6);
       blip(660, 0.25, 0.16); setTimeout(() => blip(880, 0.35, 0.16), 160);
     } else {
@@ -519,12 +650,13 @@ function toWorld(e) {
 }
 let lastPointer = null, lastPointerT = 0, spaceHeld = false;
 function callButtonRect(i) { return { x: 330 + i * 188, y: 762, w: 178, h: 24 }; }
-function titleButtonRect(i) { return { x: 500, y: 452 + i * 56, w: 600, h: 46 }; }
+function titleButtonRect(i) { return { x: 500, y: 424 + i * 50, w: 600, h: 42 }; }
 const TITLE_MENU = [
-  { label: () => `▶  Match vs Computer — ${AI_LEVELS[G.aiLevel].name}  (4 ends)`, act: () => { G.mode = 'ai'; G.demo = false; resetMatch(); } },
-  { label: () => `▶  Demo quick match — ${AI_LEVELS[G.aiLevel].name}  (2 ends)`, act: () => { G.mode = 'ai'; G.demo = true; resetMatch(); } },
-  { label: () => '▶  Practice ice — call shots, charge the glow', act: () => { G.mode = 'practice'; G.demo = false; resetMatch(); } },
-  { label: () => '▶  Two players, one sheet  (4 ends)', act: () => { G.mode = 'two'; G.demo = false; resetMatch(); } },
+  { label: () => `▶  Match vs Computer — ${AI_LEVELS[G.aiLevel].name}  (4 ends)`, act: () => { G.puzzle = -1; G.mode = 'ai'; G.demo = false; resetMatch(); } },
+  { label: () => `▶  Demo quick match — ${AI_LEVELS[G.aiLevel].name}  (2 ends)`, act: () => { G.puzzle = -1; G.mode = 'ai'; G.demo = true; resetMatch(); } },
+  { label: () => `▶  Tactical puzzles — ${G.puzzleStars.reduce((a, b) => a + b, 0)}/${PUZZLES.length * 3} stars`, act: () => startPuzzle(G.puzzleStars.findIndex(s => s < 3) < 0 ? 0 : G.puzzleStars.findIndex(s => s < 3)) },
+  { label: () => '▶  Practice ice — call shots, charge the glow', act: () => { G.puzzle = -1; G.mode = 'practice'; G.demo = false; resetMatch(); } },
+  { label: () => '▶  Two players, one sheet  (4 ends)', act: () => { G.puzzle = -1; G.mode = 'two'; G.demo = false; resetMatch(); } },
   { label: () => `Opponent: ${AI_LEVELS[G.aiLevel].name}  —  click / press 7·8·9 to change`, act: () => { G.aiLevel = (G.aiLevel + 1) % 3; } },
 ];
 function inRect(p, r) { return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h; }
@@ -543,6 +675,8 @@ canvas.addEventListener('pointerdown', e => {
       if (inRect(p, callButtonRect(i))) { selectCall(i); return; }
     }
   }
+  if (G.help) { G.help = false; return; }
+  if (G.screen === 'puzzleDone') { startPuzzle((G.puzzle + 1) % PUZZLES.length); return; }
   if (G.screen === 'endSummary') { G.end++; G.screen = 'play'; startEnd(); return; }
   if (G.screen === 'matchOver') { G.screen = 'title'; return; }
   if (G.paused) { G.paused = false; return; }
@@ -593,8 +727,15 @@ addEventListener('keydown', e => {
     return;
   }
   if (k === 'p') G.paused = !G.paused;
+  if (k === 'h') G.help = !G.help;
   if (k === 'm') { muted = !muted; say(muted ? 'Sound off.' : 'Sound on.', 1.4); }
-  if (k === 'r') { G.screen = 'title'; }
+  if (k === 'r') { G.puzzle = -1; G.screen = 'title'; }
+  if (k === 'i' && G.mode === 'practice' && G.puzzle < 0 && G.phase === 'aim') {
+    G.iceIndex = (G.iceIndex + 1) % ICE_CONDITIONS.length;
+    G.ice = ICE_CONDITIONS[G.iceIndex];
+    say(`Ice: ${G.ice.name} — ${G.ice.note}.`, 2.6);
+  }
+  if (G.screen === 'puzzleDone' && (k === 'enter' || k === ' ')) startPuzzle((G.puzzle + 1) % PUZZLES.length);
   if (G.screen === 'endSummary' && (k === 'enter' || k === ' ')) { G.end++; G.screen = 'play'; startEnd(); }
   if (G.screen === 'matchOver' && k === 'enter') G.screen = 'title';
   if (G.phase === 'aim' && G.screen === 'play') {
@@ -618,7 +759,8 @@ function update(now) {
   prevT = now;
   G.time += dt;
   if (G.messageT > 0) G.messageT -= dt;
-  for (const t of G.brushTrail) t.life -= dt * 0.012; // charged ice lasts the end
+  for (const t of G.brushTrail) t.life -= dt * 0.012 * G.ice.decay; // charged ice lasts the end
+  if (G.releaseT > 0) G.releaseT -= dt;
   G.brushTrail = G.brushTrail.filter(t => t.life > 0);
   for (const p of G.particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
   G.particles = G.particles.filter(p => p.life > 0);
@@ -698,6 +840,16 @@ function drawSheet() {
     ctx.fillStyle = `rgba(255,255,255,${p.a})`;
     ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill();
   }
+  // Ice sheen: long diagonal reflections that drift with the aurora.
+  for (let i = 0; i < 5; i++) {
+    const sx = SHEET.x + ((i * 340 + G.time * 14) % (SHEET.w + 420)) - 210;
+    const sheen = ctx.createLinearGradient(sx, SHEET.y, sx + 190, SHEET.y + SHEET.h);
+    sheen.addColorStop(0, 'rgba(255,255,255,0)');
+    sheen.addColorStop(0.5, `rgba(190,240,255,${0.05 + i * 0.012})`);
+    sheen.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = sheen;
+    ctx.fillRect(sx, SHEET.y, 190, SHEET.h);
+  }
   // Centre line and hog lines.
   ctx.strokeStyle = 'rgba(70,130,190,0.5)'; ctx.lineWidth = 3;
   ctx.beginPath(); ctx.moveTo(SHEET.x, HOUSE.y); ctx.lineTo(SHEET.x + SHEET.w, HOUSE.y); ctx.stroke();
@@ -756,8 +908,11 @@ function drawStone(s, ghost = false) {
   ctx.save();
   ctx.translate(s.x, s.y);
   if (ghost) ctx.globalAlpha = 0.85;
-  ctx.fillStyle = 'rgba(20,50,80,0.28)';
-  ctx.beginPath(); ctx.ellipse(4, 7, STONE_R, STONE_R * 0.82, 0, 0, 7); ctx.fill();
+  // Soft contact shadow + faint reflection on the ice.
+  ctx.fillStyle = 'rgba(20,50,80,0.30)';
+  ctx.beginPath(); ctx.ellipse(5, 8, STONE_R * 1.04, STONE_R * 0.8, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.20)';
+  ctx.beginPath(); ctx.ellipse(-3, STONE_R * 0.92, STONE_R * 0.8, 5, 0, 0, 7); ctx.fill();
   const body = ctx.createRadialGradient(-7, -8, 3, 0, 0, STONE_R + 2);
   body.addColorStop(0, '#f4f7fa'); body.addColorStop(0.55, '#b9c6d2'); body.addColorStop(1, '#71879a');
   ctx.fillStyle = body;
@@ -780,6 +935,14 @@ function drawStone(s, ghost = false) {
   ctx.fillStyle = '#e8eef4';
   ctx.beginPath(); ctx.arc(0, 0, 4.4, 0, 7); ctx.fill();
   ctx.restore();
+  // Specular highlight, fixed to the arena light (not rotating).
+  ctx.save(); ctx.translate(s.x, s.y);
+  const spec = ctx.createRadialGradient(-8, -10, 1, -8, -10, 13);
+  spec.addColorStop(0, 'rgba(255,255,255,0.85)');
+  spec.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = spec;
+  ctx.beginPath(); ctx.arc(-8, -10, 13, 0, 7); ctx.fill();
+  ctx.restore();
 }
 
 function drawBroom(x, y, angle, team) {
@@ -795,19 +958,34 @@ function drawBroom(x, y, angle, team) {
   ctx.restore();
 }
 
-function predictedPath() {
-  // Simulate the throw (no collisions) for the dotted aim guide.
+function chargeAt(x, y) {
+  let charge = 0;
+  for (const t of G.brushTrail) {
+    const dd = Math.hypot(x - t.x, y - t.y);
+    if (dd < t.width) charge = Math.max(charge, (t.charge || 0.5) * (1 - dd / t.width) * Math.min(1, t.life));
+  }
+  return charge;
+}
+function predictedPath(mode = 'plain') {
+  // Simulate the throw (no collisions). Three forecasts:
+  // plain = no sweeping on bare ice, sweep = hard sweeping throughout,
+  // glow = no sweeping but riding the aurora-charged ice as it lies.
   const pts = [];
   let x = HACK.x, y = HACK.y;
   const speed = 240 + G.aimPower * 430;
   let vx = Math.cos(G.aimAngle) * speed, vy = Math.sin(G.aimAngle) * speed;
   const dt = 1 / 30;
-  for (let i = 0; i < 150; i++) {
+  for (let i = 0; i < 340; i++) {
     const sp = Math.hypot(vx, vy);
     if (sp < 4) break;
-    const curl = G.spin * 26 * Math.min(1, 190 / Math.max(sp, 60));
+    const charge = mode === 'glow' ? chargeAt(x, y) : 0;
+    const curl = G.spin * 26 * Math.min(1, 190 / Math.max(sp, 60)) * (1 - 0.55 * charge);
     vx += (-vy / sp) * curl * dt; vy += (vx / sp) * curl * dt;
-    const ns = Math.max(0, sp - FRICTION * dt);
+    let friction = mode === 'sweep'
+      ? iceFriction() - (iceFriction() - SWEPT_FRICTION * G.ice.friction) * 0.85
+      : iceFriction();
+    friction *= (1 - 0.45 * charge * G.ice.charge);
+    const ns = Math.max(0, sp - friction * dt);
     const k = ns / Math.hypot(vx, vy); vx *= k; vy *= k;
     x += vx * dt; y += vy * dt;
     if (i % 3 === 0) pts.push({ x, y });
@@ -815,6 +993,11 @@ function predictedPath() {
   }
   return pts;
 }
+const FORECASTS = [
+  { mode: 'plain', label: 'no sweep', color: '10,70,140' },
+  { mode: 'sweep', label: 'hard sweep', color: '20,150,220' },
+  { mode: 'glow', label: 'ride the glow', color: '20,190,110' },
+];
 
 function drawHud() {
   // Scoreboard bar.
@@ -827,7 +1010,7 @@ function drawHud() {
     : 'Two players, one sheet', 118, 84, 18, '#7fb2d9', 'left', 600);
   // Ice report: how much of the lane is aurora-charged.
   const cov = Math.round(chargedCoverage() * 100);
-  text(`Ice: ${cov}% charged${cov > 22 ? ' — ride the glow!' : ''}`, 118, 110, 16, cov > 0 ? '#7dffc4' : '#5f87a8', 'left', 700);
+  text(`${G.ice.name} · ${cov}% charged${cov > 22 ? ' — ride the glow!' : ''}`, 118, 110, 16, cov > 0 ? '#7dffc4' : '#5f87a8', 'left', 700);
   // Team panels.
   for (let t = 0; t < 2; t++) {
     const x = 560 + t * 330;
@@ -886,7 +1069,7 @@ function drawHud() {
     ctx.fillStyle = grad;
     roundRect(x + 74, y - 9, w * G.aimPower, 18, 9); ctx.fill();
     // Draw-weight marker: power that stops on the button.
-    const drawPower = (Math.sqrt(2 * FRICTION * (HOUSE.x - HACK.x)) - 240) / 430;
+    const drawPower = (Math.sqrt(2 * iceFriction() * (HOUSE.x - HACK.x)) - 240) / 430;
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(x + 74 + w * drawPower - 2, y - 14, 4, 28);
     text('button', x + 74 + w * drawPower, y + 24, 14, '#bfe6ff', 'center', 600);
@@ -947,10 +1130,30 @@ function draw() {
 
   // Aim guide + stone at the hack.
   if (G.screen === 'play' && (G.phase === 'aim' || G.phase === 'aiAim')) {
-    const pts = predictedPath();
-    pts.forEach((p, i) => {
-      ctx.fillStyle = `rgba(10,70,140,${0.95 - i / pts.length * 0.4})`;
-      ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, 7); ctx.fill();
+    // Three-way forecast: no sweep / hard sweep / ride the glow.
+    let pts = [];
+    for (const f of FORECASTS) {
+      const path = predictedPath(f.mode);
+      if (f.mode === 'plain') pts = path;
+      path.forEach((p, i) => {
+        ctx.fillStyle = `rgba(${f.color},${0.9 - i / Math.max(1, path.length) * 0.45})`;
+        ctx.beginPath(); ctx.arc(p.x, p.y, f.mode === 'plain' ? 7 : 5.5, 0, 7); ctx.fill();
+      });
+      if (path.length) {
+        const e = path[path.length - 1];
+        ctx.strokeStyle = `rgba(${f.color},0.95)`; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.arc(e.x, e.y, STONE_R * 0.72, 0, 7); ctx.stroke();
+      }
+    }
+    // Forecast legend, top-left of the sheet.
+    ctx.fillStyle = 'rgba(7,22,40,0.82)';
+    roundRect(SHEET.x + 14, SHEET.y + 12, 196, 82, 10); ctx.fill();
+    text('FORECAST', SHEET.x + 28, SHEET.y + 28, 13, '#8fc3e8', 'left', 800);
+    FORECASTS.forEach((f, i) => {
+      const ly = SHEET.y + 50 + i * 17;
+      ctx.fillStyle = `rgb(${f.color})`;
+      ctx.beginPath(); ctx.arc(SHEET.x + 34, ly, 5.5, 0, 7); ctx.fill();
+      text(f.label, SHEET.x + 48, ly + 1, 14, '#eaf6ff', 'left', 700);
     });
     if (pts.length) {
       const end = pts[pts.length - 1];
@@ -983,6 +1186,27 @@ function draw() {
       ctx.beginPath(); ctx.moveTo(HACK.x, HACK.y); ctx.lineTo(G.drag.now.x, G.drag.now.y); ctx.stroke();
       ctx.setLineDash([]);
     }
+  }
+
+  // Scoring glow: the house breathes aurora light at the measured finish.
+  if (G.screen === 'endSummary' || G.screen === 'matchOver' || G.screen === 'puzzleDone') {
+    const pulse = 0.5 + 0.5 * Math.sin(G.time * 3.4);
+    for (let i = 0; i < 3; i++) {
+      ctx.strokeStyle = `rgba(125,255,196,${0.35 - i * 0.1 + pulse * 0.18})`;
+      ctx.lineWidth = 5 - i;
+      ctx.beginPath();
+      ctx.arc(HOUSE.x, HOUSE.y, HOUSE.r + 14 + i * 17 + pulse * 7, 0, 7);
+      ctx.stroke();
+    }
+  }
+  // Delivery animation: an expanding ring where the stone left the hack.
+  if (G.releaseT > 0) {
+    const t = 1 - G.releaseT / 0.45;
+    ctx.strokeStyle = `rgba(125,255,196,${0.75 * (1 - t)})`;
+    ctx.lineWidth = 4 * (1 - t) + 1;
+    ctx.beginPath(); ctx.arc(HACK.x, HACK.y, STONE_R + t * 88, 0, 7); ctx.stroke();
+    ctx.strokeStyle = `rgba(120,220,255,${0.5 * (1 - t)})`;
+    ctx.beginPath(); ctx.arc(HACK.x, HACK.y, STONE_R + t * 52, 0, 7); ctx.stroke();
   }
 
   for (const s of G.stones) if (s.live) drawStone(s);
@@ -1028,7 +1252,11 @@ function draw() {
       ctx.lineWidth = 2; ctx.stroke();
       text(item.label(), 800, r.y + r.h / 2 + 1, 22, '#eaf6ff', 'center', 700);
     });
-    text('Keys 1-4 choose mode · 7/8/9 opponent · Enter starts', 800, 772, 17, '#5f87a8', 'center', 600);
+    const ladderText = G.ladder.every(Boolean)
+      ? '🏆 CHAMPION — Rookie ✓  Pro ✓  Champion ✓'
+      : `Championship ladder:  Rookie ${G.ladder[0] ? '✓' : '·'}  Pro ${G.ladder[1] ? '✓' : '·'}  Champion ${G.ladder[2] ? '✓' : '·'}  — beat all three in 4-end matches`;
+    text(ladderText, 800, 744, 18, G.ladder.every(Boolean) ? '#ffd76a' : '#8fc3e8', 'center', 800);
+    text('Keys 1-4 choose mode · 7/8/9 opponent · H help · Enter starts', 800, 776, 17, '#5f87a8', 'center', 600);
   } else if (G.screen === 'endSummary') {
     const { team, points } = G.lastScored || { team: -1, points: 0 };
     const measuredLines = G.measured.length
@@ -1057,9 +1285,32 @@ function draw() {
       ...rows,
       measuredLine,
       callLine ? `Your calls: ${callLine}` : '',
+      G.ladderNote || '',
       '',
       'Click for the title screen',
     ], w < 0 ? '#bfe6ff' : TEAM[w].light);
+  }
+  if (G.screen === 'puzzleDone' && G.puzzle >= 0) {
+    const pz = PUZZLES[G.puzzle];
+    drawOverlayPanel(pz.name.toUpperCase(), [
+      G.puzzleResult,
+      pz.goal,
+      `Puzzle stars: ${G.puzzleStars.reduce((a, b) => a + b, 0)}/${PUZZLES.length * 3}`,
+      '',
+      'Click / Enter: next puzzle   ·   R: menu',
+    ], '#7dffc4');
+  }
+  if (G.help) {
+    drawOverlayPanel('HOW TO PLAY', [
+      'Drag back & release (or Enter) to throw · A/D spin · arrows fine-tune',
+      'Sweep: fast mouse strokes or hold Space — sweeping charges the ice',
+      'Charged ice lasts the end: later stones ride the glow further, straighter',
+      'Forecast dots: dark = no sweep · blue = hard sweep · green = ride the glow',
+      'Call your shot 1-5: Draw · Guard · Takeout · Freeze · Raise',
+      'Free guards protected for 4 stones · measured finish in cm',
+      'Ice changes every end · I changes ice in practice',
+      'P pause · M sound · R menu · H close help',
+    ], '#7dffc4');
   }
   if (G.paused) drawOverlayPanel('PAUSED', ['Press P or click to resume', 'R returns to the title screen']);
 }
@@ -1096,19 +1347,31 @@ function stageShot(name) {
     G.message = 'Red scores 2. Hammer passes to Yellow.';
     return;
   }
-  // play: red stone sliding toward the house, brush trail behind the brooms.
-  const s = { x: HOUSE.x - 430, y: HOUSE.y + 128, vx: 240, vy: -46, team: 0, spin: 1, angle: 0.7, live: true };
-  G.stones.push(s);
-  for (let i = 0; i < 26; i++) {
+  // play: aiming frame — charged lane, three-way forecast, call strip and
+  // coach line all in one shot, on Aurora Storm ice.
+  G.phase = 'aim'; G.turn = 0; G.call = 0;
+  G.iceIndex = 3; G.ice = ICE_CONDITIONS[3];
+  G.aimAngle = -0.035; G.aimPower = 0.56; G.spin = 1;
+  G.callStats = [
+    { att: 4, hit: 3 }, { att: 2, hit: 2 }, { att: 3, hit: 2 },
+    { att: 1, hit: 1 }, { att: 2, hit: 1 },
+  ];
+  G.message = 'End 3 · Aurora Storm — ride the glow to the button!';
+  G.callResult = '✓ Freeze made — 18cm from their shot stone · sweep saved ~64cm';
+  for (let k = 0; k < 52; k++) {
+    const t = k / 51;
     G.brushTrail.push({
-      x: s.x + 58 - i * 17, y: s.y - 11 + i * 3.4 + Math.sin(i * 1.4) * 9,
-      life: 1 - i / 34, width: 58, angle: -0.19,
+      x: HACK.x + 170 + t * (HOUSE.x - HACK.x - 200),
+      y: HOUSE.y + 104 - t * 104 + Math.sin(t * 5.2) * 15,
+      life: 1, width: 60, angle: -0.1, charge: 1,
     });
   }
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 36; i++) {
     G.particles.push({
-      x: s.x + 40 + (Math.random() - 0.5) * 130, y: s.y + (Math.random() - 0.5) * 90,
+      x: HOUSE.x - 360 + (Math.random() - 0.5) * 420,
+      y: HOUSE.y + 40 + (Math.random() - 0.5) * 150,
       vx: 0, vy: 0, life: 0.9, r: 1.6 + Math.random() * 2.4,
+      color: '125,255,196',
     });
   }
 }
