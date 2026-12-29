@@ -95,7 +95,9 @@ const G = {
   aimAngle: 0, aimPower: 0.52, spin: 1,
   drag: null,
   sweep: 0,               // 0..1 current sweeping effort
-  brushTrail: [],         // {x,y,life,width}
+  brushTrail: [],         // {x,y,life,width,charge} aurora-charged ice, lasts the end
+  auroraCharge: 0,        // 0..1 charge under the moving stone
+  auroraSeen: false,
   particles: [],
   message: '',
   messageT: 0,
@@ -115,7 +117,7 @@ function resetMatch() {
   startEnd();
 }
 function startEnd() {
-  G.stones = []; G.thrown = [0, 0]; G.brushTrail = []; G.particles = [];
+  G.stones = []; G.thrown = [0, 0]; G.brushTrail = []; G.particles = []; G.auroraCharge = 0; G.auroraSeen = false;
   G.turn = 1 - G.hammer;
   G.phase = 'aim'; G.aimAngle = 0; G.aimPower = 0.52; G.spin = 1; G.drag = null;
   say(`End ${G.end} of ${TOTAL_ENDS} — ${TEAM[G.turn].name} to throw. ${TEAM[G.hammer].name} has the hammer.`);
@@ -176,9 +178,21 @@ function stepPhysics(dt) {
     if (speed > 0.01) {
       anyMoving = true;
       const sweeping = G.phase === 'moving' && s === G.stones[G.stones.length - 1];
-      const friction = sweeping ? FRICTION - (FRICTION - SWEPT_FRICTION) * G.sweep : FRICTION;
+      // Aurora charge: ice swept earlier stays charged for the whole end.
+      // A stone riding a charged trail glides further and curls less.
+      let charge = 0;
+      for (const t of G.brushTrail) {
+        const dd = Math.hypot(s.x - t.x, s.y - t.y);
+        if (dd < t.width) charge = Math.max(charge, (t.charge || 0.5) * (1 - dd / t.width) * Math.min(1, t.life));
+      }
+      if (sweeping) {
+        G.auroraCharge = charge;
+        if (charge > 0.35 && !G.auroraSeen) { G.auroraSeen = true; say('Aurora charge! Charged ice carries the stone further and straightens its curl.', 3.4); }
+      }
+      const baseFriction = sweeping ? FRICTION - (FRICTION - SWEPT_FRICTION) * G.sweep : FRICTION;
+      const friction = baseFriction * (1 - 0.45 * charge);
       // Curl: lateral acceleration, stronger as the stone slows.
-      const curl = s.spin * 26 * Math.min(1, 190 / Math.max(speed, 60));
+      const curl = s.spin * 26 * Math.min(1, 190 / Math.max(speed, 60)) * (1 - 0.55 * charge);
       const px = -s.vy / speed, py = s.vx / speed;
       s.vx += px * curl * dt;
       s.vy += py * curl * dt;
@@ -191,7 +205,7 @@ function stepPhysics(dt) {
       if (sweeping && G.sweep > 0.12 && speed > 40) {
         const fx = s.x + (s.vx / speed) * (STONE_R + 16);
         const fy = s.y + (s.vy / speed) * (STONE_R + 16);
-        G.brushTrail.push({ x: fx, y: fy, life: 1, width: 30 + G.sweep * 34, angle: Math.atan2(s.vy, s.vx) });
+        G.brushTrail.push({ x: fx, y: fy, life: 1, width: 30 + G.sweep * 34, angle: Math.atan2(s.vy, s.vx), charge: 0.35 + G.sweep * 0.65 });
         if (Math.random() < 0.75) {
           G.particles.push({
             x: fx + (Math.random() - 0.5) * 44, y: fy + (Math.random() - 0.5) * 44,
@@ -365,7 +379,7 @@ function update(now) {
   prevT = now;
   G.time += dt;
   if (G.messageT > 0) G.messageT -= dt;
-  for (const t of G.brushTrail) t.life -= dt * 0.55;
+  for (const t of G.brushTrail) t.life -= dt * 0.012; // charged ice lasts the end
   G.brushTrail = G.brushTrail.filter(t => t.life > 0);
   for (const p of G.particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
   G.particles = G.particles.filter(p => p.life > 0);
@@ -598,7 +612,7 @@ function drawHud() {
   if (G.screen === 'play' && G.phase === 'aim') {
     hint = (G.mode === 'ai' && G.turn === 1) ? 'Yellow is lining up…'
       : `Drag back & release to throw · A/D spin (${G.spin > 0 ? 'curls right ↷' : 'curls left ↶'}) · arrows fine-tune · Enter throws`;
-  } else if (G.phase === 'moving') hint = 'SWEEP! Fast mouse strokes or hold Space to carry the stone further';
+  } else if (G.phase === 'moving') hint = 'SWEEP! Mouse strokes or Space — sweeping charges the ice for later stones';
   else if (G.screen === 'endSummary') hint = 'Click or press Enter for the next end';
   else if (G.screen === 'matchOver') hint = 'Click for the title screen · R restarts';
   text(hint, 800, 852, 20, '#8fc3e8', 'center', 600);
@@ -628,6 +642,16 @@ function drawHud() {
     roundRect(x + 74, y - 9, w, 18, 9); ctx.fill();
     ctx.fillStyle = '#4fc3ff';
     roundRect(x + 74, y - 9, w * G.sweep, 18, 9); ctx.fill();
+    // Aurora charge meter: charged ice under the stone.
+    const ax = 1180;
+    text('AURORA', ax, y - 2, 16, '#7dffc4', 'left', 800);
+    ctx.fillStyle = 'rgba(255,255,255,0.14)';
+    roundRect(ax + 84, y - 9, 200, 18, 9); ctx.fill();
+    const ag = ctx.createLinearGradient(ax + 84, 0, ax + 284, 0);
+    ag.addColorStop(0, '#37d67a'); ag.addColorStop(0.6, '#4fc3ff'); ag.addColorStop(1, '#c77dff');
+    ctx.fillStyle = ag;
+    roundRect(ax + 84, y - 9, 200 * Math.min(1, G.auroraCharge), 18, 9); ctx.fill();
+    if (G.auroraCharge > 0.35) text('CHARGED!', ax + 84 + 100, y + 24, 15, '#7dffc4', 'center', 800);
   }
 }
 
@@ -694,7 +718,8 @@ function draw() {
       'Curling under the northern lights',
       '',
       'Drag back and release to throw your stone.',
-      'Sweep with fast mouse strokes — or hold Space —',
+      'Sweep to charge the ice with aurora light —',
+      'later stones ride the glow further and straighter.',
       'to carry it further. Closest to the button scores.',
       '',
       G.mode === 'ai' ? '▶  1  Play vs Computer      2  Two players' : '   1  Play vs Computer    ▶  2  Two players',
