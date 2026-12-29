@@ -1,5 +1,11 @@
 # Aurora Stones — Curling
 
+[![make.fun](https://make.fun/badge/best-curling-game-20261228-2125.svg)](https://make.fun/bounty/best-curling-game-20261228-2125)
+[![rank](https://make.fun/badge/best-curling-game-20261228-2125/NiMama1111/aurora-stones-curling-/rank.svg)](https://make.fun/bounty/best-curling-game-20261228-2125)
+[![reward](https://make.fun/badge/best-curling-game-20261228-2125/NiMama1111/aurora-stones-curling-/reward.svg)](https://make.fun/bounty/best-curling-game-20261228-2125)
+
+An entry for the [make.fun best curling game bounty](https://make.fun/bounty/best-curling-game-20261228-2125).
+
 An original top-down curling game that plays offline in a desktop browser.
 Red vs Yellow under aurora ribbons: eight stones each per end, four ends,
 hammer to the team that did not score.
