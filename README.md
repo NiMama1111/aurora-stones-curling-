@@ -6,6 +6,8 @@
 
 An entry for the [make.fun best curling game bounty](https://make.fun/bounty/best-curling-game-20261228-2125).
 
+**Aurora charge:** sweeping charges the ice with aurora light for the rest of the end. Later stones riding a glowing trail glide further and curl less — sweep early to build a highway, or avoid your opponent's glow.
+
 An original top-down curling game that plays offline in a desktop browser.
 Red vs Yellow under aurora ribbons: eight stones each per end, four ends,
 hammer to the team that did not score.
