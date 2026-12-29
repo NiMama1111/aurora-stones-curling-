@@ -1,3 +1,9 @@
+// Aurora Stones — Aurora Charge Curling (Node 22, standard library only).
+// Sweep to charge the ice with aurora light: charged ice lasts the whole end,
+// and later stones riding the glow glide further and curl less. Five shot
+// calls (Draw / Guard / Takeout / Freeze / Raise), the free-guard rule,
+// centimetre-measured finishes, a coach strip with win chance and ice
+// report, three AI opponents, demo and practice modes — all in game/.
 // A working best-game-01 entry (Node 22, standard library only): the game is this directory's
 // game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
 // modules, no library and no network request), and the program hands it in. It copies game/ and
