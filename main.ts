@@ -18,7 +18,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,7 +31,28 @@ const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+// Hand in only the screenshots shots.json declares (at most the 4 the caps
+// below allow), in name order. Copying the whole folder let stale shots from
+// an earlier set (2-start.jpg, 3-end.jpg) ride along beside the current four,
+// and buildDossier then refused the entry: 6 screenshots, over the max of 4,
+// so main.ts exited 1 and no dossier.json was written.
+if (existsSync(join(here, 'screenshots'))) {
+  let declared: string[] = [];
+  try {
+    const shots = JSON.parse(readFileSync(join(here, 'shots.json'), 'utf8')) as { name?: unknown }[];
+    declared = shots
+      .map((s) => s.name)
+      .filter((name): name is string => typeof name === 'string' && /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(name));
+  } catch {
+    declared = [];
+  }
+  const present = readdirSync(join(here, 'screenshots'), { withFileTypes: true })
+    .filter((e) => e.isFile() && !e.name.startsWith('.'))
+    .map((e) => e.name)
+    .sort();
+  const chosen = (declared.length > 0 ? declared.filter((name) => present.includes(name)) : present).slice(0, 4);
+  for (const name of chosen) copyFileSync(join(here, 'screenshots', name), join(out, 'screenshots', name));
+}
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
