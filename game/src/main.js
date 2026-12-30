@@ -9,7 +9,7 @@
 // with fast mouse strokes or hold Space. Eight stones each per end, hammer
 // to the team that did not score.
 const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
+let ctx = canvas.getContext('2d'); // swapped briefly when caching layers
 const statusEl = document.getElementById('status');
 
 const W = 1600, H = 900;
@@ -88,7 +88,10 @@ const PUZZLES = [
 
 let view = { scale: 1, ox: 0, oy: 0 };
 function resize() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  // Cap the backing store at 1920x1080: the sheet is 1600x900 logical, so
+  // rendering at full 2x DPR on a big monitor just burns fill-rate.
+  const dpr = Math.min(window.devicePixelRatio || 1, 2,
+    1920 / Math.max(1, innerWidth), 1080 / Math.max(1, innerHeight));
   canvas.width = Math.round(innerWidth * dpr);
   canvas.height = Math.round(innerHeight * dpr);
   view.scale = Math.min(canvas.width / W, canvas.height / H);
@@ -113,6 +116,31 @@ const pebbles = [];
   for (let i = 0; i < 2600; i++) {
     pebbles.push({ x: SHEET.x + rnd() * SHEET.w, y: SHEET.y + rnd() * SHEET.h, r: 0.8 + rnd() * 1.9, a: 0.05 + rnd() * 0.16 });
   }
+}
+// Pre-render the 2600 pebbles once; redrawing them every frame was pure waste.
+const pebbleLayer = document.createElement('canvas');
+pebbleLayer.width = W; pebbleLayer.height = H;
+{
+  const pc = pebbleLayer.getContext('2d');
+  for (const p of pebbles) {
+    pc.fillStyle = `rgba(255,255,255,${p.a})`;
+    pc.beginPath(); pc.arc(p.x, p.y, p.r, 0, 7); pc.fill();
+  }
+}
+// Cached bulb halo sprites (one per colour) instead of ~52 radial
+// gradients created fresh every frame.
+const haloSprites = {};
+function haloSprite(col) {
+  if (!haloSprites[col]) {
+    const c = document.createElement('canvas'); c.width = c.height = 68;
+    const g = c.getContext('2d');
+    const grad = g.createRadialGradient(34, 34, 2, 34, 34, 34);
+    grad.addColorStop(0, `rgba(${col},0.85)`);
+    grad.addColorStop(1, `rgba(${col},0)`);
+    g.fillStyle = grad; g.fillRect(0, 0, 68, 68);
+    haloSprites[col] = c;
+  }
+  return haloSprites[col];
 }
 
 // ---- sound: tiny generated clicks and ice hiss, no audio files ----
@@ -393,17 +421,22 @@ function measuredFinish() {
     .slice(0, 3)
     .map(s => ({ team: s.team, cm: Math.round(dist(s, HOUSE) * CM_PER_PX) }));
 }
+let coverageCache = { t: -1, v: 0 };
 function chargedCoverage() {
   // Share of the playing lane covered by charged ice, sampled on a grid.
-  if (!G.brushTrail.length) return 0;
+  // Cached: grid x trail was ~144 x thousands of hypot() every frame.
+  if (G.time - coverageCache.t < 0.5) return coverageCache.v;
+  coverageCache.t = G.time;
+  if (!G.brushTrail.length) { coverageCache.v = 0; return 0; }
   let hit = 0, total = 0;
   for (let x = HOG_X; x < HOUSE.x + HOUSE.r; x += 46) {
     for (let y = HOUSE.y - HOUSE.r; y <= HOUSE.y + HOUSE.r; y += 46) {
       total++;
-      if (G.brushTrail.some(t => Math.hypot(x - t.x, y - t.y) < t.width)) hit++;
+      if (G.brushTrail.some(t => Math.abs(x - t.x) < t.width && Math.abs(y - t.y) < t.width && Math.hypot(x - t.x, y - t.y) < t.width)) hit++;
     }
   }
-  return total ? hit / total : 0;
+  coverageCache.v = total ? hit / total : 0;
+  return coverageCache.v;
 }
 function winChanceRed() {
   const diff = G.score[0] - G.score[1];
@@ -506,6 +539,7 @@ function stepPhysics(dt) {
       // A stone riding a charged trail glides further and curls less.
       let charge = 0;
       for (const t of G.brushTrail) {
+        if (Math.abs(s.x - t.x) > t.width || Math.abs(s.y - t.y) > t.width) continue;
         const dd = Math.hypot(s.x - t.x, s.y - t.y);
         if (dd < t.width) charge = Math.max(charge, (t.charge || 0.5) * (1 - dd / t.width) * Math.min(1, t.life));
       }
@@ -549,7 +583,14 @@ function stepPhysics(dt) {
       if (sweeping && G.sweep > 0.12 && speed > 40) {
         const fx = s.x + (s.vx / speed) * (STONE_R + 16);
         const fy = s.y + (s.vy / speed) * (STONE_R + 16);
-        G.brushTrail.push({ x: fx, y: fy, life: 1, width: 30 + G.sweep * 34, angle: Math.atan2(s.vy, s.vx), charge: Math.min(1.2, (0.35 + G.sweep * 0.65) * G.ice.charge) });
+        // Space trail stamps ~20px apart and cap the lane: pushing one per
+        // physics substep (180/s, kept all end) grew to thousands of
+        // shadow-blurred ellipses per frame and tanked the frame rate.
+        const lastT = G.brushTrail[G.brushTrail.length - 1];
+        if (!lastT || Math.hypot(fx - lastT.x, fy - lastT.y) > 26) {
+          G.brushTrail.push({ x: fx, y: fy, life: 1, width: 30 + G.sweep * 34, angle: Math.atan2(s.vy, s.vx), charge: Math.min(1.2, (0.35 + G.sweep * 0.65) * G.ice.charge) });
+          if (G.brushTrail.length > 280) G.brushTrail.splice(0, G.brushTrail.length - 280);
+        }
         if (Math.random() < 0.75) {
           G.particles.push({
             x: fx + (Math.random() - 0.5) * 44, y: fy + (Math.random() - 0.5) * 44,
@@ -794,6 +835,7 @@ function update(now) {
   G.brushTrail = G.brushTrail.filter(t => t.life > 0);
   for (const p of G.particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
   G.particles = G.particles.filter(p => p.life > 0);
+  if (G.particles.length > 260) G.particles.splice(0, G.particles.length - 260);
 
   if (!G.paused && !G.shotMode && G.screen === 'play') {
     if (spaceHeld && G.phase === 'moving') G.sweep = Math.min(1, G.sweep + dt * 3.4);
@@ -827,12 +869,12 @@ function update(now) {
 }
 
 // ---- drawing ----
-function roundRect(x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
+function roundRect(x, y, w, h, r, g = ctx) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r);
+  g.closePath();
 }
 function text(str, x, y, size, color, align = 'center', weight = 700) {
   ctx.font = `${weight} ${size}px "Segoe UI", system-ui, sans-serif`;
@@ -840,11 +882,51 @@ function text(str, x, y, size, color, align = 'center', weight = 700) {
   ctx.fillText(str, x, y);
 }
 
-function drawSheet() {
-  // Arena backdrop with aurora ribbons.
-  const bg = ctx.createLinearGradient(0, 0, 0, H);
+// Static arena (backdrop, boards, ice, pebbles) pre-rendered once; only
+// the animated aurora, lights, trail and paw are drawn per frame.
+let sheetLayer = null;
+let trailLayer = null, trailLayerT = -1;
+let sheetDyn = null, sheetDynT = -1;
+function buildSheetLayer() {
+  sheetLayer = document.createElement('canvas');
+  sheetLayer.width = W; sheetLayer.height = H;
+  const c = sheetLayer.getContext('2d');
+  const bg = c.createLinearGradient(0, 0, 0, H);
   bg.addColorStop(0, '#0a1a30'); bg.addColorStop(0.55, '#0d2742'); bg.addColorStop(1, '#081423');
-  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  c.fillStyle = bg; c.fillRect(0, 0, W, H);
+  c.fillStyle = '#5a3d24';
+  roundRect(SHEET.x - 22, SHEET.y - 22, SHEET.w + 44, SHEET.h + 44, 26, c); c.fill();
+  c.fillStyle = '#6f4c2c';
+  roundRect(SHEET.x - 14, SHEET.y - 14, SHEET.w + 28, SHEET.h + 28, 20, c); c.fill();
+  const ice = c.createLinearGradient(SHEET.x, SHEET.y, SHEET.x, SHEET.y + SHEET.h);
+  ice.addColorStop(0, '#eaf6ff'); ice.addColorStop(0.5, '#d7ecfb'); ice.addColorStop(1, '#c3e0f5');
+  c.fillStyle = ice;
+  roundRect(SHEET.x, SHEET.y, SHEET.w, SHEET.h, 14, c); c.fill();
+  c.save();
+  roundRect(SHEET.x, SHEET.y, SHEET.w, SHEET.h, 14, c); c.clip();
+  c.drawImage(pebbleLayer, 0, 0);
+  c.restore();
+}
+
+function drawSheet() {
+  // Whole sheet (aurora, lights, rings, trail, paw) cached ~12x/s; stones,
+  // cats and HUD still draw every frame so motion stays smooth.
+  if (!sheetDyn || G.time - sheetDynT > 0.08) {
+    if (!sheetDyn) { sheetDyn = document.createElement('canvas'); sheetDyn.width = W; sheetDyn.height = H; }
+    const real = ctx;
+    ctx = sheetDyn.getContext('2d');
+    ctx.clearRect(0, 0, W, H);
+    drawSheetFull();
+    ctx = real;
+    sheetDynT = G.time;
+  }
+  ctx.drawImage(sheetDyn, 0, 0);
+}
+
+function drawSheetFull() {
+  if (!sheetLayer) buildSheetLayer();
+  ctx.drawImage(sheetLayer, 0, 0);
+  // Arena backdrop aurora ribbons.
   for (let i = 0; i < 3; i++) {
     ctx.beginPath();
     for (let x = 0; x <= W; x += 24) {
@@ -854,11 +936,6 @@ function drawSheet() {
     ctx.strokeStyle = `rgba(${90 + i * 30},255,${190 - i * 40},${0.13 - i * 0.03})`;
     ctx.lineWidth = 17 - i * 4; ctx.lineCap = 'round'; ctx.stroke();
   }
-  // Wooden boards around the sheet.
-  ctx.fillStyle = '#5a3d24';
-  roundRect(SHEET.x - 22, SHEET.y - 22, SHEET.w + 44, SHEET.h + 44, 26); ctx.fill();
-  ctx.fillStyle = '#6f4c2c';
-  roundRect(SHEET.x - 14, SHEET.y - 14, SHEET.w + 28, SHEET.h + 28, 20); ctx.fill();
   // Festive arena string lights along the boards (Gemini cover direction:
   // warm holiday rink, not a bare practice sheet).
   const bulbCols = ['255,214,120', '255,150,195', '125,255,196', '150,215,255'];
@@ -874,28 +951,17 @@ function drawSheet() {
       const y = edgeY + Math.sin((x - SHEET.x) / 120) * 3 + 4;
       const tw = 0.75 + 0.25 * Math.sin(G.time * 3 + i * 1.3 + edgeY);
       const col = bulbCols[i % bulbCols.length];
-      const halo = ctx.createRadialGradient(x, y, 1, x, y, 17);
-      halo.addColorStop(0, `rgba(${col},${0.85 * tw})`);
-      halo.addColorStop(1, `rgba(${col},0)`);
-      ctx.fillStyle = halo;
-      ctx.beginPath(); ctx.arc(x, y, 17, 0, 7); ctx.fill();
+      ctx.globalAlpha = tw;
+      ctx.drawImage(haloSprite(col), x - 17, y - 17, 34, 34);
+      ctx.globalAlpha = 1;
       ctx.fillStyle = `rgba(${col},1)`;
       ctx.beginPath(); ctx.arc(x, y, 3.6, 0, 7); ctx.fill();
       ctx.fillStyle = 'rgba(255,255,255,0.9)';
       ctx.beginPath(); ctx.arc(x - 1, y - 1, 1.3, 0, 7); ctx.fill();
     }
   }
-  // Ice.
-  const ice = ctx.createLinearGradient(SHEET.x, SHEET.y, SHEET.x, SHEET.y + SHEET.h);
-  ice.addColorStop(0, '#eaf6ff'); ice.addColorStop(0.5, '#d7ecfb'); ice.addColorStop(1, '#c3e0f5');
-  ctx.fillStyle = ice;
-  roundRect(SHEET.x, SHEET.y, SHEET.w, SHEET.h, 14); ctx.fill();
   ctx.save();
   roundRect(SHEET.x, SHEET.y, SHEET.w, SHEET.h, 14); ctx.clip();
-  for (const p of pebbles) {
-    ctx.fillStyle = `rgba(255,255,255,${p.a})`;
-    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill();
-  }
   // Ice sheen: long diagonal reflections that drift with the aurora.
   for (let i = 0; i < 5; i++) {
     const sx = SHEET.x + ((i * 340 + G.time * 14) % (SHEET.w + 420)) - 210;
@@ -977,37 +1043,51 @@ function drawSheet() {
   ctx.fillStyle = '#33475e';
   roundRect(HACK.x - 34, HACK.y - 44, 15, 34, 5); ctx.fill();
   roundRect(HACK.x - 34, HACK.y + 10, 15, 34, 5); ctx.fill();
-  // Charged ice: aurora glow that pulses and lasts the whole end.
-  for (const t of G.brushTrail) {
-    const pulse = 0.72 + 0.28 * Math.sin(G.time * 3.2 + t.x * 0.012 + t.y * 0.02);
-    const a = Math.min(1, t.life) * (t.charge || 0.5) * pulse;
-    ctx.save();
-    ctx.translate(t.x, t.y); ctx.rotate(t.angle);
-    ctx.shadowColor = 'rgba(80,255,180,0.9)'; ctx.shadowBlur = 26 * a;
-    ctx.fillStyle = `rgba(80,255,180,${0.30 * a})`;
-    ctx.beginPath(); ctx.ellipse(0, 0, 44, t.width * 0.85, 0, 0, 7); ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.fillStyle = `rgba(120,220,255,${0.26 * a})`;
-    ctx.beginPath(); ctx.ellipse(0, 0, 31, t.width / 2, 0, 0, 7); ctx.fill();
-    ctx.fillStyle = `rgba(210,150,255,${0.16 * a})`;
-    ctx.beginPath(); ctx.ellipse(0, 0, 22, t.width / 3, 0, 0, 7); ctx.fill();
-    ctx.strokeStyle = `rgba(255,255,255,${0.4 * a})`;
-    ctx.lineWidth = 2;
-    for (let i = -2; i <= 2; i++) {
-      ctx.beginPath(); ctx.moveTo(-26, i * t.width / 6); ctx.lineTo(26, i * t.width / 6); ctx.stroke();
+  // Charged ice lane, cached to an offscreen layer refreshed ~8x/s:
+  // hundreds of overlapping glow stamps per frame was the main lag.
+  if (!trailLayer || G.time - trailLayerT > 0.12) {
+    if (!trailLayer) { trailLayer = document.createElement('canvas'); trailLayer.width = W; trailLayer.height = H; }
+    const g = trailLayer.getContext('2d');
+    g.clearRect(0, 0, W, H);
+    g.save();
+    roundRect(SHEET.x, SHEET.y, SHEET.w, SHEET.h, 14, g); g.clip();
+    // Charged ice: aurora glow that pulses and lasts the whole end.
+    for (const t of G.brushTrail) {
+      const pulse = 0.72 + 0.28 * Math.sin(G.time * 3.2 + t.x * 0.012 + t.y * 0.02);
+      const a = Math.min(1, t.life) * (t.charge || 0.5) * pulse;
+      g.save();
+      g.translate(t.x, t.y); g.rotate(t.angle);
+      // Soft glow via a wide translucent ellipse — shadowBlur per stamp was
+      // the single most expensive draw in the game.
+      g.fillStyle = `rgba(80,255,180,${0.13 * a})`;
+      g.beginPath(); g.ellipse(0, 0, 58, t.width * 1.15, 0, 0, 7); g.fill();
+      g.fillStyle = `rgba(80,255,180,${0.30 * a})`;
+      g.beginPath(); g.ellipse(0, 0, 44, t.width * 0.85, 0, 0, 7); g.fill();
+      g.fillStyle = `rgba(120,220,255,${0.26 * a})`;
+      g.beginPath(); g.ellipse(0, 0, 31, t.width / 2, 0, 0, 7); g.fill();
+      g.fillStyle = `rgba(210,150,255,${0.16 * a})`;
+      g.beginPath(); g.ellipse(0, 0, 22, t.width / 3, 0, 0, 7); g.fill();
+      g.strokeStyle = `rgba(255,255,255,${0.4 * a})`;
+      g.lineWidth = 2;
+      for (let i = -1; i <= 1; i++) {
+        g.beginPath(); g.moveTo(-26, i * t.width / 6); g.lineTo(26, i * t.width / 6); g.stroke();
+      }
+      // Direction chevrons racing down the charged lane (speed you can read
+      // in a still screenshot).
+      if (((t.x / 46) | 0) % 3 === 0) {
+        const slide = ((G.time * 90 + t.x) % 46) - 23;
+        g.strokeStyle = `rgba(255,255,255,${0.75 * a})`;
+        g.lineWidth = 4; g.lineCap = 'round';
+        g.beginPath();
+        g.moveTo(slide - 9, -t.width * 0.32); g.lineTo(slide + 7, 0);
+        g.lineTo(slide - 9, t.width * 0.32); g.stroke();
+      }
+      g.restore();
     }
-    // Direction chevrons racing down the charged lane (speed you can read
-    // in a still screenshot).
-    if (((t.x / 46) | 0) % 3 === 0) {
-      const slide = ((G.time * 90 + t.x) % 46) - 23;
-      ctx.strokeStyle = `rgba(255,255,255,${0.75 * a})`;
-      ctx.lineWidth = 4; ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(slide - 9, -t.width * 0.32); ctx.lineTo(slide + 7, 0);
-      ctx.lineTo(slide - 9, t.width * 0.32); ctx.stroke();
-    }
-    ctx.restore();
+    g.restore();
+    trailLayerT = G.time;
   }
+  ctx.drawImage(trailLayer, 0, 0);
   // Bobo's Cat Paw Lucky Stone pad: a big pink paw print on the ice.
   if (G.paw && G.screen === 'play') {
     const pulse = 1 + 0.06 * Math.sin(G.time * 4);
@@ -1213,12 +1293,17 @@ function drawBroom(x, y, angle, team) {
 function chargeAt(x, y) {
   let charge = 0;
   for (const t of G.brushTrail) {
+    if (Math.abs(x - t.x) > t.width || Math.abs(y - t.y) > t.width) continue;
     const dd = Math.hypot(x - t.x, y - t.y);
     if (dd < t.width) charge = Math.max(charge, (t.charge || 0.5) * (1 - dd / t.width) * Math.min(1, t.life));
   }
   return charge;
 }
+let forecastCache = { key: '', paths: {} };
 function predictedPath(mode = 'plain') {
+  const fkey = [G.aimAngle.toFixed(4), G.aimPower.toFixed(4), G.spin, G.iceIndex, G.brushTrail.length].join('|');
+  if (forecastCache.key !== fkey) forecastCache = { key: fkey, paths: {} };
+  if (forecastCache.paths[mode]) return forecastCache.paths[mode];
   // Simulate the throw (no collisions). Three forecasts:
   // plain = no sweeping on bare ice, sweep = hard sweeping throughout,
   // glow = no sweeping but riding the aurora-charged ice as it lies.
@@ -1243,6 +1328,7 @@ function predictedPath(mode = 'plain') {
     if (i % 3 === 0) pts.push({ x, y });
     if (x > SHEET.x + SHEET.w) break;
   }
+  forecastCache.paths[mode] = pts;
   return pts;
 }
 const FORECASTS = [
@@ -1698,3 +1784,4 @@ const shot = new URLSearchParams(location.search).get('shot');
 if (shot) stageShot(shot);
 
 requestAnimationFrame(update);
+
