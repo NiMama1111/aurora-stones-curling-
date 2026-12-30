@@ -6,6 +6,8 @@
 
 An entry for the [make.fun best curling game bounty](https://make.fun/bounty/best-curling-game-20261228-2125).
 
+**Bobo the calico sweeper cat** (cream calico, pink bow) sweeps beside every moving stone. Her pink **Cat Paw Lucky Stone** paw-print pad appears once per end — the first stone to ride over it gets a full aurora charge and carries further.
+
 **Aurora charge:** sweeping charges the ice with aurora light for the rest of the end. Later stones riding a glowing trail glide further and curl less — sweep early to build a highway, or avoid your opponent's glow.
 
 An original top-down curling game that plays offline in a desktop browser.
