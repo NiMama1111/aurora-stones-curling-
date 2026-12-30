@@ -1,4 +1,7 @@
-// Aurora Stones — Aurora Charge Curling.
+// Aurora Stones — Aurora Charge Curling, with Bobo the calico sweeper cat.
+// Bobo (cream calico, pink bow) sweeps beside every moving stone, and her
+// pink Cat Paw Lucky Stone pad appears once per end: the first stone to ride
+// over the paw print gets a full aurora charge and carries further.
 // Sweep to charge the ice with aurora light: charged ice lasts the whole end,
 // and later stones riding the glow glide further and curl less. Call your
 // shot (Draw / Guard / Takeout / Freeze / Raise), mind the free-guard rule,
@@ -187,6 +190,8 @@ const G = {
   puzzleStars: PUZZLES.map(() => 0),
   puzzleResult: '',
   ladder: [false, false, false], // AI levels beaten (championship ladder)
+  paw: null,              // Cat Paw Lucky Stone pad {x,y,used}, once per end
+  showMeasure: false,     // draw measured cm lines to the closest stones
 };
 function iceFriction() { return FRICTION * G.ice.friction; }
 // Ladder + puzzle stars persist where storage exists (file:// may refuse).
@@ -220,6 +225,14 @@ function resetMatch() {
 }
 function startEnd() {
   G.stones = []; G.thrown = [0, 0]; G.brushTrail = []; G.particles = []; G.auroraCharge = 0; G.auroraSeen = false;
+  G.showMeasure = false;
+  // Bobo's Cat Paw Lucky Stone pad: one pink paw print per end, off the
+  // direct line so riding it is a choice, not a freebie.
+  G.paw = {
+    x: HOUSE.x - 470 + Math.random() * 200,
+    y: HOUSE.y + (Math.random() < 0.5 ? -1 : 1) * (118 + Math.random() * 78),
+    used: false,
+  };
   // Roll the ice for this end (practice keeps the chosen sheet).
   if (G.mode !== 'practice' && G.puzzle < 0) G.iceIndex = Math.floor(Math.random() * ICE_CONDITIONS.length);
   G.ice = ICE_CONDITIONS[G.iceIndex];
@@ -408,6 +421,7 @@ function coachTip() {
   if (stonesThrown < 4 && bestStone(G.turn)) return 'Coach: your stone is shot — call Guard (2) and hide it. Free guards are protected.';
   if (shot.team === 1 - G.turn && shot.points >= 2) return 'Coach: they lie 2 — Takeout (3) their shot stone before it grows.';
   if (shot.team === 1 - G.turn) return 'Coach: Freeze (4) on their shot stone, or Takeout (3) if you have the weight.';
+  if (G.paw && !G.paw.used) return 'Coach: 🐾 ride over Bobo\'s paw print for a full charge!';
   if (cov > 22) return `Coach: charged ice covers ${cov}% of the lane — ride the glow, take weight off.`;
   if (G.hammer === G.turn && stonesLeft(G.turn) === 1) return 'Coach: hammer stone — Draw (1) for the win, sweep hard to charge the line.';
   return 'Coach: sweep early to charge a glowing highway for your later stones.';
@@ -494,6 +508,22 @@ function stepPhysics(dt) {
       for (const t of G.brushTrail) {
         const dd = Math.hypot(s.x - t.x, s.y - t.y);
         if (dd < t.width) charge = Math.max(charge, (t.charge || 0.5) * (1 - dd / t.width) * Math.min(1, t.life));
+      }
+      // Cat Paw Lucky Stone: riding over Bobo's paw print charges the stone.
+      if (G.paw && !G.paw.used && Math.hypot(s.x - G.paw.x, s.y - G.paw.y) < 58) {
+        charge = Math.max(charge, 1);
+        if (sweeping && speed > 40) {
+          G.paw.used = true;
+          say('🐾 Cat Paw Lucky Stone! Bobo\'s paw print charges the stone — it carries further!', 3.6);
+          blip(880, 0.18, 0.14); setTimeout(() => blip(1174, 0.24, 0.14), 120);
+          for (let k = 0; k < 30; k++) {
+            const ang = Math.random() * Math.PI * 2, sp = 50 + Math.random() * 150;
+            G.particles.push({ x: G.paw.x, y: G.paw.y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp,
+              life: 0.5 + Math.random() * 0.5, r: 1.8 + Math.random() * 2.8,
+              color: k % 2 ? '255,150,200' : '125,255,196' });
+          }
+          G.brushTrail.push({ x: G.paw.x, y: G.paw.y, life: 1, width: 74, angle: Math.atan2(s.vy, s.vx), charge: 1.2 });
+        }
       }
       if (sweeping) {
         G.auroraCharge = charge;
@@ -829,6 +859,32 @@ function drawSheet() {
   roundRect(SHEET.x - 22, SHEET.y - 22, SHEET.w + 44, SHEET.h + 44, 26); ctx.fill();
   ctx.fillStyle = '#6f4c2c';
   roundRect(SHEET.x - 14, SHEET.y - 14, SHEET.w + 28, SHEET.h + 28, 20); ctx.fill();
+  // Festive arena string lights along the boards (Gemini cover direction:
+  // warm holiday rink, not a bare practice sheet).
+  const bulbCols = ['255,214,120', '255,150,195', '125,255,196', '150,215,255'];
+  for (const edgeY of [SHEET.y - 15, SHEET.y + SHEET.h + 15]) {
+    ctx.strokeStyle = 'rgba(30,20,12,0.55)'; ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let x = SHEET.x - 6; x <= SHEET.x + SHEET.w + 6; x += 24) {
+      const y = edgeY + Math.sin((x - SHEET.x) / 120) * 3;
+      x === SHEET.x - 6 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    for (let i = 0, x = SHEET.x + 18; x < SHEET.x + SHEET.w; i++, x += 56) {
+      const y = edgeY + Math.sin((x - SHEET.x) / 120) * 3 + 4;
+      const tw = 0.75 + 0.25 * Math.sin(G.time * 3 + i * 1.3 + edgeY);
+      const col = bulbCols[i % bulbCols.length];
+      const halo = ctx.createRadialGradient(x, y, 1, x, y, 17);
+      halo.addColorStop(0, `rgba(${col},${0.85 * tw})`);
+      halo.addColorStop(1, `rgba(${col},0)`);
+      ctx.fillStyle = halo;
+      ctx.beginPath(); ctx.arc(x, y, 17, 0, 7); ctx.fill();
+      ctx.fillStyle = `rgba(${col},1)`;
+      ctx.beginPath(); ctx.arc(x, y, 3.6, 0, 7); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.beginPath(); ctx.arc(x - 1, y - 1, 1.3, 0, 7); ctx.fill();
+    }
+  }
   // Ice.
   const ice = ctx.createLinearGradient(SHEET.x, SHEET.y, SHEET.x, SHEET.y + SHEET.h);
   ice.addColorStop(0, '#eaf6ff'); ice.addColorStop(0.5, '#d7ecfb'); ice.addColorStop(1, '#c3e0f5');
@@ -849,6 +905,46 @@ function drawSheet() {
     sheen.addColorStop(1, 'rgba(255,255,255,0)');
     ctx.fillStyle = sheen;
     ctx.fillRect(sx, SHEET.y, 190, SHEET.h);
+  }
+  // Aurora reflected in the ice: green/violet ribbons drifting over the
+  // sheet, with star sparkles — the sky is in the ice, not just above it.
+  for (let i = 0; i < 4; i++) {
+    ctx.beginPath();
+    for (let x = SHEET.x; x <= SHEET.x + SHEET.w; x += 26) {
+      const y = SHEET.y + 78 + i * 138 + Math.sin(x / 300 + G.time * 0.45 + i * 2.1) * 34;
+      x === SHEET.x ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = i % 2
+      ? `rgba(190,130,255,${0.20 - i * 0.03})` : `rgba(70,255,175,${0.24 - i * 0.035})`;
+    ctx.lineWidth = 52 - i * 8; ctx.lineCap = 'round'; ctx.stroke();
+    ctx.strokeStyle = `rgba(255,255,255,${0.16 - i * 0.02})`;
+    ctx.lineWidth = 11; ctx.stroke();
+  }
+  // Warm arena light pools reflected on the glossy ice.
+  for (const [lx, ly] of [[SHEET.x + 300, SHEET.y + 60], [SHEET.x + SHEET.w - 300, SHEET.y + 60],
+                          [HOUSE.x, HOUSE.y + HOUSE.r + 120]]) {
+    const pool = ctx.createRadialGradient(lx, ly, 10, lx, ly, 330);
+    pool.addColorStop(0, 'rgba(255,226,170,0.20)');
+    pool.addColorStop(1, 'rgba(255,226,170,0)');
+    ctx.fillStyle = pool;
+    ctx.beginPath(); ctx.ellipse(lx, ly, 330, 150, 0, 0, 7); ctx.fill();
+  }
+  // Long mirror streaks: the sheet reads as polished, reflective ice.
+  for (let i = 0; i < 7; i++) {
+    const y = SHEET.y + 54 + i * 82 + Math.sin(G.time * 0.8 + i * 2.4) * 6;
+    const streak = ctx.createLinearGradient(SHEET.x, y, SHEET.x + SHEET.w, y);
+    streak.addColorStop(0, 'rgba(255,255,255,0)');
+    streak.addColorStop(0.35 + 0.05 * Math.sin(G.time + i), 'rgba(255,255,255,0.13)');
+    streak.addColorStop(0.62, 'rgba(190,240,255,0.05)');
+    streak.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = streak;
+    ctx.fillRect(SHEET.x, y, SHEET.w, 7);
+  }
+  for (let i = 0; i < 70; i++) {
+    const sx = SHEET.x + ((i * 613) % SHEET.w), sy = SHEET.y + ((i * 389) % SHEET.h);
+    const tw = 0.35 + 0.65 * Math.abs(Math.sin(G.time * 1.6 + i * 1.7));
+    ctx.fillStyle = `rgba(255,255,255,${0.35 * tw})`;
+    ctx.beginPath(); ctx.arc(sx, sy, 1.7, 0, 7); ctx.fill();
   }
   // Centre line and hog lines.
   ctx.strokeStyle = 'rgba(70,130,190,0.5)'; ctx.lineWidth = 3;
@@ -887,8 +983,10 @@ function drawSheet() {
     const a = Math.min(1, t.life) * (t.charge || 0.5) * pulse;
     ctx.save();
     ctx.translate(t.x, t.y); ctx.rotate(t.angle);
-    ctx.fillStyle = `rgba(80,255,180,${0.20 * a})`;
-    ctx.beginPath(); ctx.ellipse(0, 0, 38, t.width * 0.72, 0, 0, 7); ctx.fill();
+    ctx.shadowColor = 'rgba(80,255,180,0.9)'; ctx.shadowBlur = 26 * a;
+    ctx.fillStyle = `rgba(80,255,180,${0.30 * a})`;
+    ctx.beginPath(); ctx.ellipse(0, 0, 44, t.width * 0.85, 0, 0, 7); ctx.fill();
+    ctx.shadowBlur = 0;
     ctx.fillStyle = `rgba(120,220,255,${0.26 * a})`;
     ctx.beginPath(); ctx.ellipse(0, 0, 31, t.width / 2, 0, 0, 7); ctx.fill();
     ctx.fillStyle = `rgba(210,150,255,${0.16 * a})`;
@@ -898,8 +996,162 @@ function drawSheet() {
     for (let i = -2; i <= 2; i++) {
       ctx.beginPath(); ctx.moveTo(-26, i * t.width / 6); ctx.lineTo(26, i * t.width / 6); ctx.stroke();
     }
+    // Direction chevrons racing down the charged lane (speed you can read
+    // in a still screenshot).
+    if (((t.x / 46) | 0) % 3 === 0) {
+      const slide = ((G.time * 90 + t.x) % 46) - 23;
+      ctx.strokeStyle = `rgba(255,255,255,${0.75 * a})`;
+      ctx.lineWidth = 4; ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(slide - 9, -t.width * 0.32); ctx.lineTo(slide + 7, 0);
+      ctx.lineTo(slide - 9, t.width * 0.32); ctx.stroke();
+    }
     ctx.restore();
   }
+  // Bobo's Cat Paw Lucky Stone pad: a big pink paw print on the ice.
+  if (G.paw && G.screen === 'play') {
+    const pulse = 1 + 0.06 * Math.sin(G.time * 4);
+    ctx.save(); ctx.translate(G.paw.x, G.paw.y); ctx.scale(pulse, pulse);
+    ctx.shadowColor = 'rgba(255,130,190,0.95)'; ctx.shadowBlur = G.paw.used ? 0 : 30;
+    drawPawPrint(0, 0, 1.55, G.paw.used ? 'rgba(255,150,200,0.28)' : 'rgba(255,110,180,0.78)');
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = G.paw.used ? 'rgba(255,150,200,0.3)' : 'rgba(255,255,255,0.85)';
+    ctx.lineWidth = 2.5; ctx.setLineDash([7, 6]);
+    ctx.beginPath(); ctx.arc(0, 0, 56, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+    ctx.restore();
+    if (!G.paw.used) {
+      ctx.fillStyle = 'rgba(90,10,50,0.85)';
+      roundRect(G.paw.x - 92, G.paw.y + 62, 184, 26, 8); ctx.fill();
+      text('🐾 CAT PAW LUCKY STONE', G.paw.x, G.paw.y + 76, 14, '#ffd3e8', 'center', 800);
+    }
+  }
+  ctx.restore();
+}
+
+function drawPawPrint(x, y, scale, color) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(scale, scale); ctx.fillStyle = color;
+  ctx.beginPath(); ctx.ellipse(0, 9, 17, 13, 0, 0, 7); ctx.fill();      // main pad
+  for (const [tx, ty, r] of [[-19, -8, 7], [-7, -15, 7.5], [7, -15, 7.5], [19, -8, 7]]) {
+    ctx.beginPath(); ctx.ellipse(tx, ty, r, r * 1.25, 0, 0, 7); ctx.fill(); // toes
+  }
+  ctx.restore();
+}
+
+// Bobo the calico sweeper cat: cream body, orange + black patches, big eyes,
+// pink bow at the neck, tail up, paws on her broom. Faces +x; `phase`
+// animates the sweeping stroke and tail.
+function drawCat(x, y, angle, scale, team, phase = 0, flip = false) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(angle); ctx.scale(flip ? -scale : scale, scale);
+  const stroke = Math.sin(phase) * 0.22;
+  // Shadow.
+  ctx.fillStyle = 'rgba(20,50,80,0.28)';
+  ctx.beginPath(); ctx.ellipse(2, 26, 44, 11, 0, 0, 7); ctx.fill();
+  // Tail, curving up behind with a cream tip.
+  ctx.strokeStyle = '#f3e3c8'; ctx.lineWidth = 11; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-38, 2);
+  ctx.quadraticCurveTo(-66, -6 + Math.sin(phase * 0.7) * 7, -62, -38); ctx.stroke();
+  ctx.strokeStyle = '#e8913a'; ctx.lineWidth = 11;
+  ctx.beginPath(); ctx.moveTo(-64, -24); ctx.quadraticCurveTo(-63, -33, -62, -38); ctx.stroke();
+  // Legs (back pair darker).
+  ctx.fillStyle = '#e8d5b5';
+  for (const [lx, ly] of [[-26, 16], [20, 17]]) {
+    roundRect(lx - 6, ly - 4, 13, 22, 6); ctx.fill();
+    ctx.fillStyle = '#fff7ea'; ctx.beginPath(); ctx.ellipse(lx + 2, ly + 19, 9, 5, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#e8d5b5';
+  }
+  // Body.
+  const bodyGrad = ctx.createRadialGradient(-6, -14, 6, 0, 0, 52);
+  bodyGrad.addColorStop(0, '#fffaf0'); bodyGrad.addColorStop(1, '#f0dcba');
+  ctx.fillStyle = bodyGrad;
+  ctx.beginPath(); ctx.ellipse(0, 0, 44, 27, 0, 0, 7); ctx.fill();
+  // Calico patches.
+  ctx.fillStyle = '#e8913a';
+  ctx.beginPath(); ctx.ellipse(-22, -13, 19, 12, -0.5, 0, 7); ctx.fill();
+  ctx.fillStyle = '#3a3230';
+  ctx.beginPath(); ctx.ellipse(14, -16, 15, 10, 0.4, 0, 7); ctx.fill();
+  ctx.fillStyle = '#e8913a';
+  ctx.beginPath(); ctx.ellipse(2, 15, 13, 8, 0.2, 0, 7); ctx.fill();
+  // Cream winter vest with pink fluffy trim.
+  ctx.fillStyle = 'rgba(255,246,230,0.92)';
+  ctx.beginPath(); ctx.ellipse(-4, 3, 30, 21, 0, 0.15, Math.PI - 0.15); ctx.fill();
+  ctx.strokeStyle = '#ffb7d5'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.ellipse(-4, 3, 30, 21, 0, 0.25, Math.PI - 0.25); ctx.stroke();
+  // Front paws reaching to the broom, sweeping back and forth.
+  ctx.save(); ctx.translate(34, 8); ctx.rotate(stroke);
+  ctx.strokeStyle = '#fff7ea'; ctx.lineWidth = 10; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(0, -4); ctx.lineTo(30, 12); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, 8); ctx.lineTo(28, 22); ctx.stroke();
+  // Broom in her paws.
+  ctx.strokeStyle = '#7a5230'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(18, 2); ctx.lineTo(52, 34); ctx.stroke();
+  ctx.fillStyle = TEAM[team].main;
+  ctx.save(); ctx.translate(56, 38); ctx.rotate(0.75);
+  roundRect(-8, -24, 16, 48, 5); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 2;
+  for (let i = -18; i <= 18; i += 6) {
+    ctx.beginPath(); ctx.moveTo(-8, i); ctx.lineTo(8, i + 3); ctx.stroke();
+  }
+  ctx.restore();
+  ctx.restore();
+  // Head.
+  ctx.save(); ctx.translate(42, -20);
+  // Ears with pink inners.
+  for (const sgn of [-1, 1]) {
+    ctx.fillStyle = sgn < 0 ? '#e8913a' : '#3a3230';
+    ctx.beginPath();
+    ctx.moveTo(sgn * 6 - 9, -14); ctx.lineTo(sgn * 15, -34); ctx.lineTo(sgn * 6 + 11, -16);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#ffb7d5';
+    ctx.beginPath();
+    ctx.moveTo(sgn * 7 - 4, -17); ctx.lineTo(sgn * 13, -28); ctx.lineTo(sgn * 7 + 6, -18);
+    ctx.closePath(); ctx.fill();
+  }
+  const headGrad = ctx.createRadialGradient(-6, -8, 4, 0, 0, 27);
+  headGrad.addColorStop(0, '#fffdf6'); headGrad.addColorStop(1, '#f3e3c8');
+  ctx.fillStyle = headGrad;
+  ctx.beginPath(); ctx.arc(0, 0, 25, 0, 7); ctx.fill();
+  // Face patches: orange over one eye, black over the other ear side.
+  ctx.fillStyle = 'rgba(232,145,58,0.9)';
+  ctx.beginPath(); ctx.ellipse(-13, -13, 11, 8, -0.6, 0, 7); ctx.fill();
+  ctx.fillStyle = 'rgba(58,50,48,0.9)';
+  ctx.beginPath(); ctx.ellipse(15, -14, 9, 7, 0.6, 0, 7); ctx.fill();
+  // Big eyes with highlights.
+  for (const ex of [-9, 10]) {
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.ellipse(ex, -2, 6.4, 7.6, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#2b2118';
+    ctx.beginPath(); ctx.ellipse(ex + 1.4, -2, 4.2, 5.6, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.arc(ex + 2.6, -4.6, 1.7, 0, 7); ctx.fill();
+  }
+  // Pink nose, mouth, whiskers, blush.
+  ctx.fillStyle = '#ff8fb8';
+  ctx.beginPath(); ctx.ellipse(1, 6, 3.4, 2.5, 0, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#a86a4a'; ctx.lineWidth = 1.8; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.arc(-2.4, 8.4, 3.4, 0.2, Math.PI * 0.85); ctx.stroke();
+  ctx.beginPath(); ctx.arc(4.4, 8.4, 3.4, Math.PI * 0.15, Math.PI * 0.8); ctx.stroke();
+  ctx.strokeStyle = 'rgba(120,100,80,0.65)'; ctx.lineWidth = 1.4;
+  for (const sgn of [-1, 1]) for (let i = 0; i < 3; i++) {
+    ctx.beginPath();
+    ctx.moveTo(sgn * 12, 4 + i * 3.4);
+    ctx.lineTo(sgn * 30, 1 + i * 5);
+    ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(255,150,190,0.45)';
+  ctx.beginPath(); ctx.ellipse(-16, 7, 5.5, 3.6, 0, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(18, 7, 5.5, 3.6, 0, 0, 7); ctx.fill();
+  ctx.restore();
+  // Pink bow at the neck.
+  ctx.save(); ctx.translate(30, 2);
+  ctx.fillStyle = '#ff7fb0';
+  for (const sgn of [-1, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(0, 0); ctx.lineTo(sgn * 15, -8); ctx.lineTo(sgn * 15, 8);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle = '#ff5c9c';
+  ctx.beginPath(); ctx.arc(0, 0, 4.6, 0, 7); ctx.fill();
+  ctx.restore();
   ctx.restore();
 }
 
@@ -919,7 +1171,7 @@ function drawStone(s, ghost = false) {
   ctx.beginPath(); ctx.arc(0, 0, STONE_R, 0, 7); ctx.fill();
   ctx.strokeStyle = 'rgba(40,65,90,0.55)'; ctx.lineWidth = 1.6; ctx.stroke();
   // Granite speckle.
-  ctx.fillStyle = 'rgba(70,95,120,0.5)';
+  ctx.fillStyle = 'rgba(70,95,120,0.22)';
   for (let i = 0; i < 9; i++) {
     const a = i * 2.399 + s.angle, rr = 5 + (i % 4) * 3.6;
     ctx.beginPath(); ctx.arc(Math.cos(a) * rr, Math.sin(a) * rr, 1.3, 0, 7); ctx.fill();
@@ -932,7 +1184,7 @@ function drawStone(s, ghost = false) {
   roundRect(-10, -4, 20, 8, 4); ctx.fill();
   ctx.fillStyle = team.light;
   roundRect(-10, -4, 20, 3.2, 1.6); ctx.fill();
-  ctx.fillStyle = '#e8eef4';
+  ctx.fillStyle = team.main;
   ctx.beginPath(); ctx.arc(0, 0, 4.4, 0, 7); ctx.fill();
   ctx.restore();
   // Specular highlight, fixed to the arena light (not rotating).
@@ -1049,7 +1301,7 @@ function drawHud() {
   let hint = '';
   if (G.screen === 'play' && G.phase === 'aim') {
     hint = (G.mode === 'ai' && G.turn === 1) ? 'Yellow is lining up…'
-      : `${coachTip()}  ·  Drag to throw · A/D spin · Enter throws`;
+      : `${coachTip()}  ·  Drag / Enter to throw`;
   } else if (G.phase === 'moving') {
     const saved = Math.round(G.sweepSavedPx * CM_PER_PX);
     hint = `SWEEP! Mouse strokes or Space — sweeping charges the ice${saved > 2 ? ` · sweep saved ~${saved}cm` : ''}`;
@@ -1181,6 +1433,8 @@ function draw() {
       text(label, t.x, t.y + STONE_R + 29, 16, '#7dffc4', 'center', 800);
     }
     drawStone({ x: HACK.x, y: HACK.y, team: G.turn, angle: G.time * 0.4 }, true);
+    // Bobo waits at the hack, broom ready.
+    drawCat(HACK.x - 92, HACK.y + 96, -0.35, 1.0, G.turn, G.time * 2.2);
     if (G.drag) {
       ctx.strokeStyle = 'rgba(20,90,160,0.8)'; ctx.lineWidth = 4; ctx.setLineDash([8, 7]);
       ctx.beginPath(); ctx.moveTo(HACK.x, HACK.y); ctx.lineTo(G.drag.now.x, G.drag.now.y); ctx.stroke();
@@ -1210,17 +1464,61 @@ function draw() {
   }
 
   for (const s of G.stones) if (s.live) drawStone(s);
+  // Measured finish: cm lines from the button to the closest stones.
+  if (G.showMeasure) {
+    const closest = G.stones.filter(s => s.live && dist(s, HOUSE) <= HOUSE.r)
+      .sort((a, b) => dist(a, HOUSE) - dist(b, HOUSE)).slice(0, 3);
+    closest.forEach((s, i) => {
+      ctx.strokeStyle = i === 0 ? '#37d67a' : 'rgba(255,255,255,0.85)';
+      ctx.lineWidth = i === 0 ? 4 : 2.5; ctx.setLineDash([9, 6]);
+      ctx.beginPath(); ctx.moveTo(HOUSE.x, HOUSE.y); ctx.lineTo(s.x, s.y); ctx.stroke();
+      ctx.setLineDash([]);
+      const mx = (HOUSE.x + s.x) / 2, my = (HOUSE.y + s.y) / 2 - 20;
+      ctx.fillStyle = 'rgba(7,22,40,0.9)';
+      roundRect(mx - 52, my - 15, 104, 30, 8); ctx.fill();
+      text(`${TEAM[s.team].name} ${Math.round(dist(s, HOUSE) * CM_PER_PX)}cm`, mx, my + 1, 17,
+        i === 0 ? '#7dffc4' : '#eaf6ff', 'center', 800);
+    });
+    drawCat(HOUSE.x - HOUSE.r - 128, HOUSE.y + HOUSE.r - 6, 0.25, 1.05, 0, G.time * 2.2);
+  }
 
   // Sweepers beside a moving stone.
   if (G.phase === 'moving') {
     const s = G.stones[G.stones.length - 1];
     if (s && s.live && Math.hypot(s.vx, s.vy) > 25) {
       const a = Math.atan2(s.vy, s.vx);
-      const wiggle = Math.sin(G.time * 26) * (6 + G.sweep * 16);
-      drawBroom(s.x + Math.cos(a) * 52 - Math.sin(a) * (34 + wiggle),
-        s.y + Math.sin(a) * 52 + Math.cos(a) * (34 + wiggle), a + Math.PI / 2, s.team);
-      drawBroom(s.x + Math.cos(a) * 52 + Math.sin(a) * (34 - wiggle),
-        s.y + Math.sin(a) * 52 - Math.cos(a) * (34 - wiggle), a - Math.PI / 2, s.team);
+      const speed = Math.hypot(s.vx, s.vy);
+      // Speed streaks + ice spray behind the stone: motion that still
+      // reads in the cover screenshot.
+      ctx.save(); ctx.translate(s.x, s.y); ctx.rotate(a);
+      for (let i = 0; i < 9; i++) {
+        const off = (i - 4) * 13, len = 60 + speed * 0.55 - Math.abs(i - 4) * 16;
+        const grad = ctx.createLinearGradient(-STONE_R - len, off, -STONE_R, off);
+        grad.addColorStop(0, 'rgba(140,255,210,0)');
+        grad.addColorStop(1, `rgba(140,255,210,${0.5 - Math.abs(i - 4) * 0.07})`);
+        ctx.strokeStyle = grad; ctx.lineWidth = 3.4; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(-STONE_R - len, off); ctx.lineTo(-STONE_R - 4, off); ctx.stroke();
+      }
+      for (let i = 0; i < 26; i++) {
+        const px = -STONE_R - ((i * 53 + G.time * 260) % 150);
+        const py = Math.sin(i * 12.9898) * 46;
+        ctx.fillStyle = `rgba(255,255,255,${0.75 - Math.abs(px) / 240})`;
+        ctx.beginPath(); ctx.arc(px, py, 1.4 + (i % 3), 0, 7); ctx.fill();
+      }
+      // Aurora reflection of the stone stretching on the glossy ice.
+      const refl = ctx.createRadialGradient(0, STONE_R + 16, 2, 0, STONE_R + 16, 64);
+      refl.addColorStop(0, 'rgba(125,255,196,0.40)');
+      refl.addColorStop(1, 'rgba(125,255,196,0)');
+      ctx.fillStyle = refl;
+      ctx.beginPath(); ctx.ellipse(0, STONE_R + 18, 58, 20, 0, 0, 7); ctx.fill();
+      ctx.restore();
+      // Bobo the calico cat sweeps on both sides of the stone — big,
+      // leaning into the stroke, the cover's foreground action.
+      const bob = Math.sin(G.time * 13) * (4 + G.sweep * 9);
+      drawCat(s.x + Math.cos(a) * 78 - Math.sin(a) * (76 + bob),
+        s.y + Math.sin(a) * 78 + Math.cos(a) * (76 + bob), a + 0.62, 1.14, s.team, G.time * 13);
+      drawCat(s.x + Math.cos(a) * 78 + Math.sin(a) * (76 - bob),
+        s.y + Math.sin(a) * 78 - Math.cos(a) * (76 - bob), a - 0.62, 1.14, s.team, G.time * 13 + Math.PI);
     }
   }
   for (const p of G.particles) {
@@ -1237,10 +1535,12 @@ function draw() {
     roundRect(330, 92, 940, 716, 28); ctx.fill();
     ctx.strokeStyle = 'rgba(125,255,196,0.55)'; ctx.lineWidth = 3; ctx.stroke();
     text('AURORA STONES', 800, 158, 62, '#bfe6ff', 'center', 800);
+    drawCat(448, 150, 0.1, 0.82, 0, G.time * 2.4);
+    drawCat(1156, 150, -0.1, 0.82, 1, G.time * 2.4 + 2, true);
     text('Sweep to charge the ice with aurora light —', 800, 212, 27, '#7dffc4', 'center', 700);
     text('charged ice lasts the end, and later stones ride the glow further and straighter.', 800, 248, 21, '#eaf6ff', 'center', 600);
     text('Call your shot:  1 Draw · 2 Guard · 3 Takeout · 4 Freeze · 5 Raise', 800, 292, 21, '#ffd76a', 'center', 700);
-    text('Free guards are protected for the first four stones. Closest stone wins — measured in cm.', 800, 326, 19, '#8fc3e8', 'center', 600);
+    text('🐾 Ride over Bobo\'s Cat Paw Lucky Stone pad for a full aurora charge!', 800, 326, 19, '#ffb7d5', 'center', 700);
     text('Drag back & release to throw · sweep with mouse strokes or Space · A/D spin · arrows fine-tune', 800, 360, 19, '#8fc3e8', 'center', 600);
     text('8 stones each per end · hammer to the team that did not score · P pause · M sound', 800, 392, 19, '#8fc3e8', 'center', 600);
     TITLE_MENU.forEach((item, i) => {
@@ -1270,6 +1570,8 @@ function draw() {
       '',
       'Click or press Enter for the next end',
     ], team < 0 ? '#bfe6ff' : TEAM[team].light);
+    drawCat(478, 672, 0.08, 0.8, 0, G.time * 2.4);
+    drawCat(1126, 672, -0.08, 0.8, 1, G.time * 2.4 + 2, true);
   } else if (G.screen === 'matchOver') {
     const w = G.score[0] === G.score[1] ? -1 : (G.score[0] > G.score[1] ? 0 : 1);
     const rows = G.endScores.map((s, i) => `End ${i + 1}:   Red ${s[0]}  ·  Yellow ${s[1]}`);
@@ -1308,6 +1610,7 @@ function draw() {
       'Forecast dots: dark = no sweep · blue = hard sweep · green = ride the glow',
       'Call your shot 1-5: Draw · Guard · Takeout · Freeze · Raise',
       'Free guards protected for 4 stones · measured finish in cm',
+      '🐾 Cat Paw Lucky Stone: first stone over the paw print gets a full charge',
       'Ice changes every end · I changes ice in practice',
       'P pause · M sound · R menu · H close help',
     ], '#7dffc4');
@@ -1315,23 +1618,37 @@ function draw() {
   if (G.paused) drawOverlayPanel('PAUSED', ['Press P or click to resume', 'R returns to the title screen']);
 }
 
-// ---- staged scenes for screenshots (?shot=start|play|end) ----
+// ---- staged scenes for screenshots (?shot=play|aim|house|end) ----
 function stageShot(name) {
   G.shotMode = true;
   G.screen = 'play'; G.mode = 'ai'; G.end = 3; G.hammer = 0;
   G.score = [4, 3]; G.thrown = [5, 5]; G.turn = 0; G.phase = 'moving';
-  G.message = 'End 3 — Red lying 1. Sweep to carry it to the button!';
-  G.messageT = 99; G.sweep = 0.85;
+  G.messageT = 99; G.sweep = 0.9; G.auroraCharge = 0.85;
+  G.iceIndex = 3; G.ice = ICE_CONDITIONS[3];
+  G.callStats = [
+    { att: 4, hit: 3 }, { att: 2, hit: 2 }, { att: 3, hit: 2 },
+    { att: 1, hit: 1 }, { att: 2, hit: 1 },
+  ];
   const place = (x, y, team, vx = 0, vy = 0) =>
     G.stones.push({ x, y, vx, vy, team, spin: 1, angle: x * 0.01, live: true });
-  if (name === 'start') {
-    G.screen = 'title'; G.stones = []; G.thrown = [0, 0]; G.score = [0, 0]; G.end = 1;
-    G.message = ''; G.phase = 'aim'; G.hammer = 1;
-    place(HOUSE.x - 40, HOUSE.y + 55, 0); place(HOUSE.x + 78, HOUSE.y - 62, 1);
-    place(HOUSE.x + 12, HOUSE.y - 118, 0); place(HOUSE.x - 118, HOUSE.y - 30, 1);
-    return;
-  }
-  // A busy house: guards, stones in the rings, one sliding in with sweepers.
+  const glowLane = () => {
+    for (let k = 0; k < 54; k++) {
+      const t = k / 53;
+      G.brushTrail.push({
+        x: HACK.x + 165 + t * (HOUSE.x - HACK.x - 190),
+        y: HOUSE.y + 108 - t * 108 + Math.sin(t * 5.2) * 15,
+        life: 1, width: 62, angle: -0.1, charge: 1,
+      });
+    }
+    for (let i = 0; i < 42; i++) {
+      G.particles.push({
+        x: 620 + ((i * 173) % 560), y: HOUSE.y + 30 + ((i * 97) % 170) - 70,
+        vx: 0, vy: 0, life: 0.95, r: 1.6 + (i % 4) * 0.7,
+        color: i % 3 ? '125,255,196' : '255,150,200',
+      });
+    }
+  };
+  // A busy house: guards, stones in the rings.
   place(HOUSE.x - 265, HOUSE.y - 88, 1);
   place(HOUSE.x - 225, HOUSE.y + 96, 0);
   place(HOUSE.x - 58, HOUSE.y + 42, 0);
@@ -1339,41 +1656,43 @@ function stageShot(name) {
   place(HOUSE.x + 30, HOUSE.y + 96, 1);
   place(HOUSE.x - 112, HOUSE.y - 58, 0);
   place(HOUSE.x + 118, HOUSE.y + 38, 0);
+  G.paw = { x: 735, y: HOUSE.y - 168, used: false };
+  if (name === 'aim') {
+    // Aiming frame: three-way forecast, CALL strip, coach line, paw pad.
+    G.phase = 'aim'; G.turn = 0; G.call = 0;
+    G.aimAngle = -0.035; G.aimPower = 0.465; G.spin = 1;
+    G.message = 'Aurora Storm — ride the glow!';
+    G.callResult = '✓ Freeze made — 18cm from their shot stone · sweep saved ~64cm';
+    glowLane();
+    return;
+  }
+  if (name === 'house') {
+    // Measured finish: cm lines to the closest stones, Bobo inspecting.
+    G.phase = 'settle'; G.turn = 0; G.call = 3;
+    G.showMeasure = true;
+    G.paw = { x: 735, y: HOUSE.y - 168, used: true };
+    G.message = 'Measured finish — Red lying 1, 76cm from the button!';
+    G.callResult = '';
+    glowLane();
+    return;
+  }
   if (name === 'end') {
     G.screen = 'endSummary'; G.phase = 'aim'; G.hammer = 1;
     G.lastScored = { team: 0, points: 2 };
     G.score = [6, 3]; G.thrown = [8, 8];
+    G.measured = measuredFinish();
+    G.paw = { x: 735, y: HOUSE.y - 168, used: true };
     place(HOUSE.x - 18, HOUSE.y + 14, 0);
+    G.measured = measuredFinish();
     G.message = 'Red scores 2. Hammer passes to Yellow.';
+    glowLane();
     return;
   }
-  // play: aiming frame — charged lane, three-way forecast, call strip and
-  // coach line all in one shot, on Aurora Storm ice.
-  G.phase = 'aim'; G.turn = 0; G.call = 0;
-  G.iceIndex = 3; G.ice = ICE_CONDITIONS[3];
-  G.aimAngle = -0.035; G.aimPower = 0.56; G.spin = 1;
-  G.callStats = [
-    { att: 4, hit: 3 }, { att: 2, hit: 2 }, { att: 3, hit: 2 },
-    { att: 1, hit: 1 }, { att: 2, hit: 1 },
-  ];
-  G.message = 'End 3 · Aurora Storm — ride the glow to the button!';
-  G.callResult = '✓ Freeze made — 18cm from their shot stone · sweep saved ~64cm';
-  for (let k = 0; k < 52; k++) {
-    const t = k / 51;
-    G.brushTrail.push({
-      x: HACK.x + 170 + t * (HOUSE.x - HACK.x - 200),
-      y: HOUSE.y + 104 - t * 104 + Math.sin(t * 5.2) * 15,
-      life: 1, width: 60, angle: -0.1, charge: 1,
-    });
-  }
-  for (let i = 0; i < 36; i++) {
-    G.particles.push({
-      x: HOUSE.x - 360 + (Math.random() - 0.5) * 420,
-      y: HOUSE.y + 40 + (Math.random() - 0.5) * 150,
-      vx: 0, vy: 0, life: 0.9, r: 1.6 + Math.random() * 2.4,
-      color: '125,255,196',
-    });
-  }
+  // play (cover): Bobo sweeping a stone down the glowing lane to the house.
+  G.phase = 'moving'; G.turn = 0; G.call = 0;
+  G.message = 'Bobo sweeps! Aurora charge carries it to the button!';
+  glowLane();
+  place(905, HOUSE.y + 18, 0, 265, -18);
 }
 const shot = new URLSearchParams(location.search).get('shot');
 if (shot) stageShot(shot);
